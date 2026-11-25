@@ -1,0 +1,35 @@
+.gnk-index-ticker {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  width: 100%;
+  min-width: 0;
+  padding: .32rem .65rem;
+  box-sizing: border-box;
+  color: #dce2ec;
+  background: #111722;
+  border-bottom: 1px solid #313a4c;
+  font-size: .83rem;
+  font-variant-numeric: tabular-nums;
+}
+.gnk-index-feed { display: flex; align-items: center; gap: .35rem; flex: none; color: #aebbd0; font-size: .72rem; }
+.gnk-index-dot { width: .4rem; height: .4rem; border-radius: 50%; background: #aebbd0; }
+.gnk-index-feed[data-live="true"] .gnk-index-dot { background: #47d7a0; }
+.gnk-index-strip { min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; }
+.gnk-index-strip::-webkit-scrollbar { display: none; }
+.gnk-index-strip:focus-visible { outline: 1px solid #8f9ee1; outline-offset: -1px; }
+.gnk-index-strip ul { display: flex; width: max-content; list-style: none; padding: 0; margin: 0; }
+.gnk-index-strip li { display: flex; align-items: center; gap: .47rem; white-space: nowrap; padding: .28rem .8rem; border-inline-start: 1px solid #343e50; }
+.gnk-index-name { color: #b9c6da; }
+.gnk-index-move { display: inline-flex; align-items: center; gap: .22rem; }
+.gnk-index-move[data-direction="up"] { color: #5adea8; }
+.gnk-index-move[data-direction="down"] { color: #ff808b; }
+.gnk-index-empty, .gnk-index-quality { color: #bdc6d6; }
+.gnk-index-quality { font-size: .7rem; }
+.gnk-index-nav { display: flex; gap: .18rem; flex: none; }
+.gnk-index-nav button { display: grid; place-items: center; width: 1.6rem; height: 1.55rem; padding: 0; border: 1px solid #424d64; border-radius: .3rem; background: #202a3b; color: inherit; }
+.gnk-index-nav button:hover { background: #303d55; }
+@media (max-width: 540px) {
+  .gnk-index-ticker { padding-inline: .35rem; gap: .3rem; }
+  .gnk-index-strip li { padding-inline: .55rem; }
+}

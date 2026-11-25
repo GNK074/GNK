@@ -30,6 +30,7 @@ import { Landing } from "../pages/Landing";
 import { Auth } from "../pages/Auth";
 import { NativePortfolio } from "../portfolio/NativePortfolio";
 import { LiveTrading, tradingModules } from "../strategies/LiveTrading";
+import { IndexTicker } from "../market/IndexTicker";
 import { Dashboard } from "../dashboard/Dashboard";
 import { Admin } from "../admin/Admin";
 
@@ -312,6 +313,7 @@ export function App() {
                 </details>
               </div>
             </header>
+            {loc.pathname === "/user/dashboard" && <IndexTicker />}
             <div className="content">
               {loc.pathname === "/notification" ? (
                 <Notifications />

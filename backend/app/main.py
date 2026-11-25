@@ -69,6 +69,9 @@ app.include_router(market_router)
 app.include_router(market_admin_router)
 app.include_router(market_ws_router)
 
+from app.market_data.index_ticker import router as index_ticker
+app.include_router(index_ticker)
+
 from app.execution.live_routes import router as live_router
 from app.execution.gnk_live import router as gnk_live_router
 app.include_router(live_router)
