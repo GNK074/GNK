@@ -1,4 +1,4 @@
-import { ArrowDownRight, ArrowUpRight, ChevronLeft, ChevronRight, Minus } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, ChevronLeft, ChevronRight, Minus, Pause, Play } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../services/api";
 import "./index-ticker.css";
@@ -27,6 +27,7 @@ const timestampFormat = new Intl.DateTimeFormat("en-IN", {
 export function IndexTicker() {
   const [feed, setFeed] = useState<Feed | null>(null);
   const [unreachable, setUnreachable] = useState(false);
+  const [scrolling, setScrolling] = useState(() => !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const strip = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -56,6 +57,18 @@ export function IndexTicker() {
       window.clearTimeout(next);
     };
   }, []);
+
+  useEffect(() => {
+    if (!scrolling) return;
+    const timer = window.setInterval(() => {
+      const element = strip.current;
+      if (!element || document.visibilityState !== "visible" || element.matches(":hover, :focus-within")) return;
+      const end = element.scrollWidth - element.clientWidth;
+      if (end <= 1) return;
+      element.scrollLeft = element.scrollLeft >= end - 1 ? 0 : element.scrollLeft + 1;
+    }, 40);
+    return () => window.clearInterval(timer);
+  }, [scrolling]);
 
   const stale = unreachable || feed?.indices.some(quote => quote.status === "stale");
   const delayed = feed?.indices.some(quote => quote.status === "delayed");
@@ -102,6 +115,10 @@ export function IndexTicker() {
         </ul>
       </div>
       <div className="gnk-index-nav">
+        <button type="button" onClick={() => setScrolling(value => !value)}
+          aria-label={scrolling ? "Pause automatic scrolling" : "Resume automatic scrolling"}>
+          {scrolling ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
+        </button>
         <button type="button" onClick={() => move(-1)} aria-label="Previous indices"><ChevronLeft size={16} /></button>
         <button type="button" onClick={() => move(1)} aria-label="Next indices"><ChevronRight size={16} /></button>
       </div>
