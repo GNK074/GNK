@@ -12,7 +12,7 @@ The Tradevia dashboard was unavailable through the public fetch. The implementat
 2. A connection needs versioned consent, GNK password and fresh GNK authenticator code. The broker profile must establish the expected user ID and a usable expiry before credentials are stored. Dhan supplies its token validity. Kite and Upstox use their documented daily cutoff estimates, with manual rechecks never extending the recorded cutoff. Display timezone is Asia/Kolkata.
 3. Manual tokens enter via request bodies. Managed account responses expose a masked ID, sanitized segment and permission labels, timestamps, and health state. The store uses the existing MultiFernet encryption keyring and records the key version. Credential envelopes bind the owner and account. PostgreSQL row policies and explicit owner predicates apply to accounts and events. Global broker identity uniqueness uses a SHA-256 account identifier fingerprint and returns a generic conflict.
 4. Optional Upstox hosted authorization uses the broker's authorization-code flow. Redis stores an encrypted, expiring ticket keyed by a hash of state and the random Secure HttpOnly browser cookie. GETDEL atomically consumes the ticket. The callback rechecks the originating GNK session, provider configuration and selected account. Server-side exchange and profile verification precede persistence. The callback redirects to a fixed relative path with a result and, on success, an opaque GNK record ID.
-5. Account checks use bounded upstream timeouts and Redis rate limits. Disconnect clears the local credential and default transactionally, then attempts Upstox revocation. A failed revocation leaves the account disconnected and tells the user to revoke manually. Remove clears the fingerprint and nickname and retains the audit events. No order, position or strategy action is performed.
+5. Account checks use bounded upstream timeouts and Redis rate limits. Disconnect clears the local credential and default transactionally, then attempts Kite or Upstox API-session revocation. DhanHQ users can manage their tokens through Dhan Web. A failed revocation leaves the account disconnected and tells the user to revoke manually. Remove clears the fingerprint and nickname and retains the audit events. No order, position or strategy action is performed.
 6. Account events hold consent acceptance time and connection activity. Existing GNK notification inbox receives connection, failure, replacement and disconnection events. Provider error bodies stay out of user-facing responses.
 
 ## Configuration and broker setup
@@ -28,7 +28,7 @@ Use a separate staging database and Redis instance. Apply GNK's existing secret-
 
 ## API
 
-Prefix `/api/v1/brokers`, matching the existing cookie path and GNK API client. Authenticated mutations use GNK's CSRF header. Sensitive mutations take the current GNK password and authenticator code. Account IDs are GNK IDs.
+Prefix `/api/v1/brokers`, matching the existing cookie path and GNK API client. Authenticated mutations use GNK's CSRF header. Connect, reconnect, account preferences and removal take the current GNK password and authenticator code. Disconnect and bulk disconnect use the signed-in GNK session and CSRF protection without a second credential prompt. Account IDs are GNK IDs.
 
 | Method and path | Operation |
 | --- | --- |
@@ -37,7 +37,8 @@ Prefix `/api/v1/brokers`, matching the existing cookie path and GNK API client. 
 | GET, PATCH, DELETE `/accounts/{id}` | Masked account detail, nickname/default, or remove |
 | POST `/accounts/{id}/validate` | Verify the existing token against the broker |
 | POST `/accounts/{id}/reconnect` | Replace the token for the verified original broker identity |
-| POST `/accounts/{id}/disconnect` | Clear local access and attempt Upstox revocation |
+| POST `/accounts/{id}/disconnect` | Clear local access and attempt supported broker revocation |
+| POST `/accounts/disconnect-all` | Clear all of the signed-in user’s broker connections and report revocation outcomes |
 | GET `/accounts/{id}/health`, `/accounts/{id}/history` | Current session state or recent audit events |
 | POST `/upstox/authorize` | Create a single-use authorization request |
 | GET `/upstox/callback` | Consume browser-bound state and verify an Upstox session |
@@ -70,7 +71,7 @@ The frontend production build passed. The focused backend run passed all 26 test
 
 The focused suite uses mocked broker transport and Redis, SQLite and GNK cookie/CSRF checks. A dedicated route test exercises the actual password and TOTP step-up and verifies recovery from a bad password and rejection of TOTP replay. The other route tests stub step-up. Validate PostgreSQL row policies, proxy behavior, real broker behavior, theme and mobile UAT, and production secret operations in staging.
 
-The remaining implementation includes Dhan and Kite hosted login, any broker-required PKCE and partner-specific handshakes, seven Coming Soon integrations, fuller revocation and session state handling, background health checks and expiry notifications, email preferences and delivery, optional AI assistance, and an administrative approval/monitoring interface. Active provider approvals and GNK's regulatory status were not established. Before any production enablement, review broker contracts and approvals, NSE/BSE requirements, applicability of the SEBI retail-algo framework, and data-protection obligations. [SEBI circular and implementation timeline](https://www.sebi.gov.in/legal/circulars/sep-2025/extension-of-timeline-for-implementation-of-sebi-circular-dated-february-04-2025-on-safer-participation-of-retail-investors-in-algorithmic-trading-_96979.html)
+The remaining implementation includes Dhan and Kite hosted login, any broker-required PKCE and partner-specific handshakes, seven Coming Soon integrations, fuller session state handling, background health checks and expiry notifications, email preferences and delivery, optional AI assistance, and an administrative approval/monitoring interface. Active provider approvals and GNK's regulatory status were not established. Before any production enablement, review broker contracts and approvals, NSE/BSE requirements, applicability of the SEBI retail-algo framework, and data-protection obligations. [SEBI circular and implementation timeline](https://www.sebi.gov.in/legal/circulars/sep-2025/extension-of-timeline-for-implementation-of-sebi-circular-dated-february-04-2025-on-safer-participation-of-retail-investors-in-algorithmic-trading-_96979.html)
 
 ## Remaining implementation sequence
 

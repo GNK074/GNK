@@ -110,7 +110,9 @@ def test_owner_mfa_routes_encryption_and_revoke(workspace, monkeypatch):
         with pytest.raises(ValueError):
             broker.open_credentials('bob', stored.id, stored.ciphertext)
     monkeypatch.setattr(broker, 'revoke_upstox', lambda token: 'revoked' if token == 'test-provider-token' else 'failed')
-    assert alice.post(path + '/disconnect', json=PROOF).json() == {'status': 'DISCONNECTED', 'revocation': 'revoked'}
+    assert alice.post(path + '/disconnect', headers={'X-CSRF-Token': 'wrong'}).status_code == 403
+    assert bob.post(path + '/disconnect').status_code == 404
+    assert alice.post(path + '/disconnect').json() == {'status': 'DISCONNECTED', 'revocation': 'revoked'}
     assert alice.post(path + '/validate').status_code == 409
     with factory() as s:
         stored = s.get(broker.Account, account['id'])
@@ -265,3 +267,35 @@ def test_dhan_snapshot_is_owner_scoped_and_read_only(workspace, monkeypatch):
     requests.clear()
     assert alice.get(path).status_code == 409
     assert not requests
+
+
+def test_bulk_disconnect_clears_only_the_signed_in_users_connections(workspace, monkeypatch):
+    from app.security.encryption import seal_credentials
+
+    factory, browser = workspace
+    with factory.begin() as s:
+        for user, provider in [('alice', 'dhan'), ('alice', 'zerodha'), ('bob', 'upstox')]:
+            account_id = user + '-' + provider
+            s.add(broker.Account(id=account_id, user_id=user, broker=provider, status='CONNECTED',
+                                 masked_client_id='••••7787', expires_at=now() + timedelta(minutes=30),
+                                 default_slot=1 if provider == 'dhan' else None,
+                                 ciphertext=seal_credentials(user, account_id,
+                                                             {'access_token': provider + '-token', 'api_key': 'fixture'})))
+    revoked = []
+
+    def revoke_zerodha(api_key, token):
+        with factory() as s:
+            assert s.get(broker.Account, 'alice-zerodha').ciphertext is None
+        revoked.append((api_key, token))
+        return 'revoked'
+
+    monkeypatch.setattr(broker, 'revoke_zerodha', revoke_zerodha)
+    alice = browser('alice')
+    path = BASE + '/accounts/disconnect-all'
+    assert alice.post(path, headers={'X-CSRF-Token': 'wrong'}).status_code == 403
+    assert alice.post(path).json() == dict(disconnected=2, revoked=1, manual=1, failed=0)
+    assert alice.post(path).json() == dict(disconnected=0, revoked=0, manual=0, failed=0)
+    assert revoked == [('fixture', 'zerodha-token')]
+    with factory() as s:
+        assert s.get(broker.Account, 'alice-dhan').default_slot is None
+        assert s.get(broker.Account, 'bob-upstox').ciphertext is not None

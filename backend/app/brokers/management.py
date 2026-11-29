@@ -1,4 +1,8 @@
 """Authenticated broker management. All provider calls are profile-only."""
+import json
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException as HTTPClientError, HTTPSConnection
+from urllib.parse import urlencode
 from datetime import timedelta, timezone
 from types import SimpleNamespace
 from typing import Literal
@@ -21,11 +25,11 @@ from app.security.encryption import open_credentials, seal_credentials
 from app.security.mfa_recovery import step_up
 
 router = APIRouter(prefix='/api/v1/brokers', tags=['Broker Management'])
-CONSENT_VERSION = 'broker-profile-v1'
+CONSENT_VERSION = 'broker-profile-v2'
 CONSENT = (
     'I authorize GNK Algo to store my encrypted API credentials and verify my broker account identity and session. '
     'Broker terms apply to my API use. Trading carries financial risk. This connection is for profile checks. '
-    'Disconnecting erases GNK’s stored credentials. GNK attempts to revoke the Upstox session. For other brokers, revoke the session in the broker portal.'
+    'Disconnecting erases GNK’s stored credentials. GNK attempts to revoke Kite and Upstox API sessions. For DhanHQ, manage the token through Dhan Web.'
 )
 DIRECTORY = {
     'dhan': ('DhanHQ', SETUP['dhan']['docs']),
@@ -61,7 +65,7 @@ class ConnectionDetails(Input):
     client_id: str = Field(min_length=1, max_length=100)
     nickname: str = Field(default='', max_length=80)
     credentials: BrokerCredentials
-    consent_version: Literal['broker-profile-v1']
+    consent_version: Literal['broker-profile-v2']
     consent_accepted: Literal[True]
 
 
@@ -276,34 +280,107 @@ def update_preferences(account_id: str, data: Preferences, request: Request, use
     return public(account)
 
 
-@router.post('/accounts/{account_id}/disconnect', dependencies=[Depends(feature)])
-@router.delete('/accounts/{account_id}', dependencies=[Depends(feature)])
-def disconnect(account_id: str, data: Proof, request: Request, user=Depends(auth), s: Session = Depends(db)):
-    lookup(s, user.id, account_id)
-    authenticate_action(request, s, user, data)
-    account = lookup(s, user.id, account_id, lock=True)
-    revoke_credentials = None
-    if account.broker == 'upstox' and account.ciphertext:
-        try:
-            revoke_credentials = open_credentials(user.id, account.id, account.ciphertext)
-        except Exception:
-            pass
+def clear_connection(s, account, *, remove=False):
+    credentials = None
+    revocation = 'not_needed'
+    if account.ciphertext:
+        revocation = 'manual'
+        if account.broker in {'upstox', 'zerodha'}:
+            revocation = 'failed'
+            try:
+                credentials = open_credentials(account.user_id, account.id, account.ciphertext)
+            except Exception:
+                pass
+    if account.status == 'DISCONNECTED' and not remove and not account.ciphertext:
+        return revocation, credentials
     account.ciphertext = account.key_version = account.expires_at = account.default_slot = None
     account.status = 'DISCONNECTED'
     account.profile = {}
-    if request.method == 'DELETE':
+    if remove:
         account.removed_at = now()
         account.broker_identity = None
         account.masked_client_id = '••••'
         account.nickname = ''
-    event(s, account, 'removed' if account.removed_at else 'disconnected')
+    event(s, account, 'removed' if remove else 'disconnected')
+    return revocation, credentials
+
+
+def revoke(broker, pending):
+    outcome, credentials = pending
+    if not credentials:
+        return outcome
+    token = credentials.get('access_token')
+    if not token:
+        return 'failed'
+    if broker == 'upstox':
+        return revoke_upstox(token)
+    api_key = credentials.get('api_key')
+    return revoke_zerodha(api_key, token) if api_key else 'failed'
+
+
+def record_revocation(s, account, outcome):
+    if outcome in {'revoked', 'failed'}:
+        event(s, account, 'broker_revoked' if outcome == 'revoked' else 'broker_revocation_failed')
+
+
+@router.post('/accounts/{account_id}/disconnect', dependencies=[Depends(feature)])
+def disconnect(account_id: str, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    limit(request, 'broker-disconnect', user.id)
+    account = lookup(s, user.id, account_id, lock=True)
+    pending = clear_connection(s, account)
     s.commit()
-    revocation = 'manual'
-    if revoke_credentials:
-        revocation = revoke_upstox(revoke_credentials.get('access_token', ''))
-        event(s, account, 'broker_revoked' if revocation == 'revoked' else 'broker_revocation_failed')
-        s.commit()
-    return {'status': 'REMOVED' if account.removed_at else 'DISCONNECTED', 'revocation': revocation}
+    outcome = revoke(account.broker, pending)
+    record_revocation(s, account, outcome)
+    s.commit()
+    return {'status': 'DISCONNECTED', 'revocation': outcome}
+
+
+@router.post('/accounts/disconnect-all', dependencies=[Depends(feature)])
+def disconnect_all(request: Request, user=Depends(auth), s: Session = Depends(db)):
+    limit(request, 'broker-disconnect', user.id)
+    accounts = list(s.scalars(select(Account).where(
+        Account.user_id == user.id, Account.removed_at.is_(None), Account.status != 'DISCONNECTED',
+    ).order_by(Account.id).with_for_update()))
+    pending = [clear_connection(s, account) for account in accounts]
+    s.commit()
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(revoke, [account.broker for account in accounts], pending))
+    for account, outcome in zip(accounts, results):
+        record_revocation(s, account, outcome)
+    s.commit()
+    return {'disconnected': len(accounts), 'revoked': results.count('revoked'),
+            'manual': results.count('manual'), 'failed': results.count('failed')}
+
+
+@router.delete('/accounts/{account_id}', dependencies=[Depends(feature)])
+def remove_account(account_id: str, data: Proof, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    lookup(s, user.id, account_id)
+    authenticate_action(request, s, user, data)
+    account = lookup(s, user.id, account_id, lock=True)
+    pending = clear_connection(s, account, remove=True)
+    s.commit()
+    outcome = revoke(account.broker, pending)
+    record_revocation(s, account, outcome)
+    s.commit()
+    return {'status': 'REMOVED', 'revocation': outcome}
+
+
+def revoke_zerodha(api_key, token):
+    # Kite requires query parameters. Use a fixed TLS host without HTTPX URL logging.
+    connection = HTTPSConnection('api.kite.trade', timeout=8)
+    try:
+        query = urlencode({'api_key': api_key, 'access_token': token})
+        connection.request('DELETE', '/session/token?' + query, headers={'X-Kite-Version': '3'})
+        response = connection.getresponse()
+        if response.status == 200:
+            data = json.loads(response.read(8192))
+            if data.get('status') == 'success' and data.get('data') is True:
+                return 'revoked'
+    except (HTTPClientError, OSError, ValueError, AttributeError):
+        pass
+    finally:
+        connection.close()
+    return 'failed'
 
 
 def revoke_upstox(token):

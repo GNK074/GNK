@@ -9,7 +9,7 @@ type Broker = { id: string; name: string; docs: string; available: boolean; oaut
 type Account = { id: string; broker: string; name: string; client_id: string; nickname: string; status: string; is_default: boolean; expires_at: string | null; verified_at: string | null; created_at: string; profile: { segments?: string[]; products?: string[]; order_types?: string[] } };
 type Event = { event: string; created_at: string; consent_version: string | null };
 type Directory = { items: Broker[]; consent: string; consent_version: string };
-type Action = "preferences" | "disconnect" | "remove";
+type Action = { kind: "preferences" | "disconnect" | "remove"; account: Account } | { kind: "disconnect-all" };
 
 const connected = (account: Account) => ["CONNECTED", "SESSION_EXPIRING"].includes(account.status);
 const formatStatus = (status: string) => status.toLowerCase().replaceAll("_", " ");
@@ -138,7 +138,7 @@ export function BrokerManagement() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [wizard, setWizard] = useState<Account | true>();
-  const [action, setAction] = useState<{ kind: Action; account: Account }>();
+  const [action, setAction] = useState<Action>();
   const [history, setHistory] = useState<{ account: Account; rows: Event[] }>();
   const [dialogError, setDialogError] = useState("");
   const [notice, setNotice] = useState("");
@@ -168,18 +168,25 @@ export function BrokerManagement() {
     event.preventDefault();
     if (!action || busy) return;
     const form = new FormData(event.currentTarget);
-    const path = "/brokers/accounts/" + action.account.id;
+    const path = action.kind === "disconnect-all" ? "/brokers/accounts/disconnect-all" : "/brokers/accounts/" + action.account.id;
     setDialogError("");
     setNotice("");
     setBusy("change");
     try {
-      if (action.kind === "preferences") await api(path, "PATCH", { ...proof(form), nickname: form.get("nickname"), make_default: form.has("make_default") });
-      if (action.kind !== "preferences") {
+      if (action.kind === "preferences") {
+        await api(path, "PATCH", { ...proof(form), nickname: form.get("nickname"), make_default: form.has("make_default") });
+      } else if (action.kind === "disconnect-all") {
+        const result = await api(path, "POST");
+        const followUp = result.manual + result.failed;
+        setNotice(`Disconnected ${result.disconnected} broker account(s). Revoked ${result.revoked} API session(s).`
+          + (followUp ? ` Revoke ${followUp} remaining session(s) in the relevant broker portal.` : ""));
+      } else {
         const removing = action.kind === "remove";
-        const result = await api(removing ? path : path + "/disconnect", removing ? "DELETE" : "POST", proof(form));
-        setNotice(result.revocation === "revoked" ? "GNK disconnected the account and Upstox revoked the session."
-          : result.revocation === "failed" ? "GNK disconnected the account. Upstox revocation failed. Revoke the session in your broker portal."
-          : "GNK cleared the stored credentials. Use your broker portal to revoke any active session.");
+        const result = await api(removing ? path : path + "/disconnect", removing ? "DELETE" : "POST", removing ? proof(form) : undefined);
+        setNotice(result.revocation === "revoked" ? "GNK disconnected the account and the broker revoked its API session."
+          : result.revocation === "failed" ? "GNK disconnected the account. Automatic revocation failed. Use your broker portal to revoke the session."
+          : result.revocation === "manual" ? "GNK disconnected the account. Use your broker portal to revoke the token."
+          : "GNK disconnected the account.");
       }
       setAction(undefined);
       await refresh().catch(failure => setError(failure.message));
@@ -195,6 +202,8 @@ export function BrokerManagement() {
       <div><h1>Broker Management</h1><p>Manage the broker accounts you’ve authorized GNK Algo to verify.</p></div>
       {directory && <div className="broker-actions">
         <button type="button" disabled={!!busy} onClick={() => void run("refresh", refresh)}>Refresh status</button>
+        {accounts.some(account => account.status !== "DISCONNECTED") &&
+          <button type="button" disabled={!!busy} onClick={() => { setDialogError(""); setAction({ kind: "disconnect-all" }); }}>Disconnect all</button>}
         <button className="button" type="button" onClick={() => setWizard(true)}>Add Broker</button>
       </div>}
     </header>
@@ -250,14 +259,17 @@ export function BrokerManagement() {
     {history && <Dialog title={"Connection history · " + history.account.name} close={() => setHistory(undefined)}>
       <ul>{history.rows.map((row, index) => <li key={index}>{date(row.created_at)} · {formatStatus(row.event)}{row.consent_version && " · Consent " + row.consent_version}</li>)}</ul>
     </Dialog>}
-    {action && <Dialog title={action.kind === "preferences" ? "Account settings" : action.kind === "remove" ? "Remove broker" : "Disconnect broker"}
+    {action && <Dialog title={action.kind === "preferences" ? "Account settings" : action.kind === "remove" ? "Remove broker" : action.kind === "disconnect-all" ? "Disconnect all brokers" : "Disconnect broker"}
       close={() => { if (!busy) setAction(undefined); }}>
       <form onSubmit={change}>
         {action.kind === "preferences" ? <>
           <label>Account nickname<input name="nickname" defaultValue={action.account.nickname} maxLength={80} /></label>
           <label className="broker-check"><input type="checkbox" name="make_default" disabled={!connected(action.account) || action.account.is_default} /> Set as default broker</label>
-        </> : <p>This clears the credentials stored by GNK for {action.account.name}. {action.account.broker === "upstox" ? " GNK will also try to revoke the Upstox session." : " Revoke the broker session in your broker portal."}</p>}
-        <ProofFields />
+        </> : action.kind === "disconnect-all"
+          ? <p>GNK will clear access to all your broker accounts and attempt to revoke Kite and Upstox API sessions. Manage DhanHQ tokens in Dhan Web.</p>
+          : <p>GNK will clear access to {action.account.name}. {action.account.broker === "dhan"
+            ? "Manage the token in Dhan Web." : "GNK will also try to revoke the broker API session."}</p>}
+        {(action.kind === "preferences" || action.kind === "remove") && <ProofFields />}
         {dialogError && <p role="alert">{dialogError}</p>}
         <button className="button" type="submit" disabled={!!busy}>{busy ? "Saving…" : "Confirm"}</button>
       </form>
