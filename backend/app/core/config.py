@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     broker_management_approved: str = ''
     broker_upstox_oauth_key: str = ''
     broker_upstox_oauth_secret: SecretStr = SecretStr('')
+    broker_zerodha_oauth_key: str = ''
+    broker_zerodha_oauth_secret: SecretStr = SecretStr('')
     individual_broker_setup_enabled: bool = False
     broker_egress_ip: str = ''
     trading_enabled: bool = False

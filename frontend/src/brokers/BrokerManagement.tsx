@@ -59,7 +59,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
     setBusy(true);
     try {
       if (selected.oauth) {
-        const result = await api("/brokers/upstox/authorize", "POST", {
+        const result = await api("/brokers/" + selected.id + "/authorize", "POST", {
           client_id: form.get("client_id"), nickname, account_id: original?.id,
           consent_version: directory.consent_version, consent_accepted: consent,
         });
@@ -98,7 +98,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
     </>}
     {step === 2 && setup && <form onSubmit={event => { event.preventDefault(); setStep(3); }}>
       <h3>{selected?.name}</h3>
-      <ol>{(selected?.oauth ? ["Find your Upstox user ID.", "Continue to Upstox and sign in to authorize the connection."] : setup.steps).map(text => <li key={text}>{text}</li>)}</ol>
+      <ol>{(selected?.oauth ? [`Find your ${selected.name} user ID.`, `Continue to ${selected.name} and sign in to authorize the connection.`] : setup.steps).map(text => <li key={text}>{text}</li>)}</ol>
       <label>Account nickname <span>(optional)</span><input value={nickname} maxLength={80} onChange={event => setNickname(event.target.value)} /></label>
       <div className="broker-actions">
         {!original && <button type="button" onClick={() => { setConsent(false); setStep(1); }}>Back</button>}
@@ -113,13 +113,13 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
         <button className="button" type="button" disabled={!consent} onClick={() => setStep(4)}>Continue</button></div>
     </>}
     {step === 4 && setup && <form onSubmit={submit}>
-      <p>{selected?.oauth ? "Continue to Upstox to authorize the connection." : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
+      <p>{selected?.oauth ? `Continue to ${selected.name} to authorize the connection.` : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
       {!selected?.oauth && <a href={setup.portal} target="_blank" rel="noreferrer">Open {selected?.name} portal</a>}
       {setup.fields.filter(field => !selected?.oauth || field.name === "client_id").map(field => <label key={field.name}>{field.label}
         <input name={field.name} required autoComplete="off" type={field.secret ? "password" : "text"} maxLength={field.name === "client_id" ? 100 : 4096} />
       </label>)}
       <div className="broker-actions"><button type="button" onClick={() => setStep(3)}>Back</button>
-        <button className="button" type="submit" disabled={busy}>{selected?.oauth ? "Continue to Upstox" : "Verify connection"}</button></div>
+        <button className="button" type="submit" disabled={busy}>{selected?.oauth ? `Continue to ${selected.name}` : "Verify connection"}</button></div>
     </form>}
     {step === 5 && (completed ? <div role="status">
       <p>{completed.name} account {completed.client_id} was verified.</p>
@@ -136,12 +136,13 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
 
   async function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!broker?.postback_supported) return;
     const clientId = new FormData(event.currentTarget).get("client_id");
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      const result = await api("/brokers/dhan/postback-url", "POST", { client_id: clientId });
+      const result = await api("/brokers/" + broker.id + "/postback-url", "POST", { client_id: clientId });
       setUrl(result.url);
     } catch (failure) {
       setError((failure as Error).message);
@@ -166,8 +167,8 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
     setMessage("");
     try {
       const result = await api("/brokers/accounts/" + encodeURIComponent(account.id) + "/postback-status");
-      setMessage(result.last_received_at ? "Last DhanHQ delivery for " + account.client_id + " · " + date(result.last_received_at)
-        : "No DhanHQ postback received for " + account.client_id + " yet.");
+      setMessage(result.last_received_at ? "Last broker delivery for " + account.client_id + " · " + date(result.last_received_at)
+        : "No postback received for " + account.client_id + " yet.");
     } catch (failure) {
       setError((failure as Error).message);
     }
@@ -188,26 +189,27 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
     {broker && <p><a href={broker.docs} target="_blank" rel="noreferrer">{broker.name} API documentation</a></p>}
     <h3>Callback URL</h3>
     {callbackUrl ? <div>
-      <p>{broker.callback_url ? "Hosted authorization is configured." : "Register this exact HTTPS URL in Upstox Developer Apps. A GNK administrator must configure the app credentials before hosted authorization can start."}</p>
-      <label>Upstox callback URL<input readOnly value={callbackUrl} /></label>
+      <p>{broker.callback_url ? "Hosted authorization is configured." : `Register this exact HTTPS URL in your ${broker.name} developer app. A GNK administrator must configure the approved app credentials to enable hosted authorization.`}</p>
+      <label>{broker.name} callback URL<input readOnly value={callbackUrl} /></label>
       <button type="button" onClick={() => void copy(callbackUrl)}>Copy callback URL</button>
     </div> : <p>{broker?.available
       ? "This GNK connection uses the broker’s token flow. No GNK callback is required."
       : "Hosted broker callback unavailable in GNK."}</p>}
     <h3>Postback URL</h3>
     {broker?.postback_supported ? <>
-      <p>Generate a private URL for your DhanHQ client ID and register it in Dhan Web when generating the access token. The URL expires after 30 days. Generating another URL for the same ID replaces the old one.</p>
+      <p>{broker.id === "dhan" ? "Register the private URL in Dhan Web when generating the access token."
+        : `Register the private URL in the approved ${broker.name} developer app.`} The URL expires after 30 days. Generating another URL for the same ID replaces the old one.</p>
       <form onSubmit={generate}>
-        <label>DhanHQ client ID<input name="client_id" type="text" inputMode="numeric" pattern="[0-9]{1,30}" required /></label>
+        <label>{broker.name} user ID<input name="client_id" type="text" inputMode={broker.id === "dhan" ? "numeric" : "text"} pattern={broker.id === "dhan" ? "[0-9]{1,30}" : "[A-Za-z0-9_\\-]{1,100}"} required /></label>
         <button type="submit" disabled={busy}>{busy ? "Generating…" : "Generate postback URL"}</button>
       </form>
       {url && <>
-        <label>Private DhanHQ postback URL<input readOnly value={url} /></label>
+        <label>Private {broker.name} postback URL<input readOnly value={url} /></label>
         <button type="button" onClick={() => void copy(url)}>Copy postback URL</button>
       </>}
-      {accounts.filter(account => account.broker === "dhan" && connected(account)).map(account =>
+      {accounts.filter(account => account.broker === broker.id && connected(account)).map(account =>
         <button key={account.id} type="button" onClick={() => void check(account)}>Check last delivery · {account.client_id}</button>)}
-    </> : <p>Postback receiver unavailable for this broker in GNK.</p>}
+    </> : <p>{broker?.id === "zerodha" && broker.available ? "Kite HTTPS postbacks require an approved platform app and its server-side signing secret." : "Postback receiver unavailable for this broker in GNK."}</p>}
     {message && <p role="status">{message}</p>}
     {error && <p role="alert">{error}</p>}
   </Dialog>;
@@ -216,6 +218,8 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
 export function BrokerManagement() {
   const [callback] = useState(() => new URLSearchParams(window.location.search));
   const authorization = callback.get("broker_auth");
+  const authorizationBroker = callback.get("provider") === "zerodha" ? "zerodha" : "upstox";
+  const authorizationName = authorizationBroker === "zerodha" ? "Zerodha Kite" : "Upstox";
   const [directory, setDirectory] = useState<Directory>();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -295,9 +299,9 @@ export function BrokerManagement() {
     </header>
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    {authorization === "connected" && accounts.some(account => account.id === callback.get("account") && account.broker === "upstox" && connected(account)) && <p role="status">Upstox authorization completed. Your account was verified.</p>}
-    {authorization === "cancelled" && <p role="status">Upstox authorization was cancelled.</p>}
-    {authorization === "failed" && <p role="alert">Upstox authorization could not be completed. Start a new connection and sign in again.</p>}
+    {authorization === "connected" && accounts.some(account => account.id === callback.get("account") && account.broker === authorizationBroker && connected(account)) && <p role="status">{authorizationName} authorization completed. Your account was verified.</p>}
+    {authorization === "cancelled" && <p role="status">{authorizationName} authorization was cancelled.</p>}
+    {authorization === "failed" && <p role="alert">{authorizationName} authorization could not be completed. Start a new connection and sign in again.</p>}
     {!loaded && <p role="status">Loading broker connections…</p>}
     {directory && <>
       <dl className="broker-summary">

@@ -196,14 +196,12 @@ def directory(user=Depends(auth)):
     from app.brokers.management_oauth import callback_registration_url, oauth_ready
     from app.brokers.postbacks import postback_ready
 
-    registration_url = callback_registration_url()
-    hosted_login = oauth_ready()
     return {'consent': CONSENT, 'consent_version': CONSENT_VERSION, 'items': [
         {'id': broker, 'name': name, 'docs': docs, 'available': approved(broker),
-         'oauth': broker == 'upstox' and hosted_login,
-         'callback_url': registration_url if broker == 'upstox' and hosted_login else None,
-         'callback_registration_url': registration_url if broker == 'upstox' else None,
-         'postback_supported': broker == 'dhan' and postback_ready(),
+         'oauth': oauth_ready(broker),
+         'callback_url': callback_registration_url(broker) if oauth_ready(broker) else None,
+         'callback_registration_url': callback_registration_url(broker),
+         'postback_supported': postback_ready(broker),
          'setup': SETUP[broker] if approved(broker) else None}
         for broker, (name, docs) in DIRECTORY.items()
     ]}

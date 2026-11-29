@@ -355,3 +355,58 @@ def test_upstox_registration_url_is_available_before_hosted_approval(workspace, 
     monkeypatch.setattr(settings, 'frontend_url', 'http://localhost:8080')
     items = alice.get(BASE).json()['items']
     assert not any(row['callback_registration_url'] for row in items)
+
+
+def test_kite_hosted_callback_is_browser_bound_and_stores_verified_token(workspace, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.brokers.individual.verifiers import ZerodhaVerifier
+
+    _, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', 'zerodha')
+    monkeypatch.setattr(settings, 'broker_zerodha_oauth_key', 'kite-test-key')
+    monkeypatch.setattr(settings, 'broker_zerodha_oauth_secret', broker.SecretStr('kite-test-secret'))
+    monkeypatch.setattr(oauth, 'exchange', lambda record, code: 'kite-token')
+    monkeypatch.setitem(broker.VERIFIERS, 'zerodha', lambda: ZerodhaVerifier(transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json={'status': 'success', 'data': {'user_id': 'ABCD1234'}}))))
+    alice, bob = browser('alice'), browser('bob')
+    started = alice.post(BASE + '/zerodha/authorize', json=DETAILS)
+    assert started.status_code == 200
+    authorization = urlsplit(started.json()['authorization_url'])
+    assert authorization.netloc == 'kite.zerodha.com'
+    state = parse_qs(parse_qs(authorization.query)['redirect_params'][0])['state'][0]
+    route = BASE + '/zerodha/callback'
+    params = {'state': state, 'request_token': 'kite-request'}
+    assert 'broker_auth=failed' in bob.get(route, params=params, follow_redirects=False).headers['location']
+    success = alice.get(route, params=params, follow_redirects=False)
+    assert 'broker_auth=connected' in success.headers['location']
+    assert 'kite-request' not in success.headers['location']
+    assert 'broker_auth=failed' in alice.get(route, params=params, follow_redirects=False).headers['location']
+
+
+@pytest.mark.parametrize('provider', ['zerodha', 'upstox'])
+def test_additional_postback_requires_matching_broker_and_account(workspace, monkeypatch, provider):
+    from urllib.parse import urlsplit
+
+    from app.core.config import digest
+
+    factory, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', 'zerodha,upstox')
+    monkeypatch.setattr(settings, 'broker_zerodha_oauth_secret', broker.SecretStr('app-secret'))
+    alice = browser('alice')
+    with factory.begin() as session:
+        session.add(broker.Account(id='test-account', user_id='alice', broker=provider, status='CONNECTED',
+                                   broker_identity=digest('ABC123'), masked_client_id='••••C123',
+                                   expires_at=now() + timedelta(hours=1)))
+    registration = alice.post(BASE + '/' + provider + '/postback-url', json={'client_id': 'ABC123'})
+    assert registration.status_code == 200
+    path = urlsplit(registration.json()['url']).path
+    assert path.startswith('/api/broker/postback/' + provider + '/')
+    body = {'user_id': 'ABC123'}
+    if provider == 'zerodha':
+        body.update(order_id='order', order_timestamp='time', checksum='wrong')
+        assert alice.post(path, json=body).status_code == 404
+        body['checksum'] = digest('ordertimeapp-secret')
+    assert alice.post(path, json=dict(body, user_id='WRONG')).status_code == 404
+    assert alice.post(path, json=body).status_code == 204
+    assert alice.get(BASE + '/accounts/test-account/postback-status').json()['last_received_at']
