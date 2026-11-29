@@ -35,18 +35,21 @@ class Start(Input):
     consent_accepted: bool
 
 
-def oauth_ready():
+def callback_registration_url():
     origin = urlsplit(settings.frontend_url)
-    return (
-        approved('upstox') and bool(settings.broker_upstox_oauth_key)
-        and bool(settings.broker_upstox_oauth_secret.get_secret_value())
-        and origin.scheme == 'https' and bool(origin.hostname)
-        and not origin.username and not origin.query and not origin.fragment and origin.path in ('', '/')
-    )
+    if (origin.scheme == 'https' and origin.hostname and not origin.username
+            and not origin.query and not origin.fragment and origin.path in ('', '/')):
+        return settings.frontend_url.rstrip('/') + CALLBACK
+    return None
+
+
+def oauth_ready():
+    return bool(approved('upstox') and callback_registration_url() and settings.broker_upstox_oauth_key
+                and settings.broker_upstox_oauth_secret.get_secret_value())
 
 
 def redirect_uri():
-    return settings.frontend_url.rstrip('/') + CALLBACK
+    return callback_registration_url()
 
 
 @router.post('/upstox/authorize', dependencies=[Depends(feature)])

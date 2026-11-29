@@ -5,7 +5,7 @@ import { api } from "../services/api";
 import "./broker-management.css";
 
 type Setup = { portal: string; steps: string[]; fields: { name: string; label: string; secret: boolean }[] };
-type Broker = { id: string; name: string; docs: string; available: boolean; oauth: boolean; callback_url: string | null; postback_supported: boolean; setup: Setup | null };
+type Broker = { id: string; name: string; docs: string; available: boolean; oauth: boolean; callback_url: string | null; callback_registration_url: string | null; postback_supported: boolean; setup: Setup | null };
 type Account = { id: string; broker: string; name: string; client_id: string; nickname: string; status: string; is_default: boolean; expires_at: string | null; verified_at: string | null; created_at: string; profile: { segments?: string[]; products?: string[]; order_types?: string[] } };
 type Event = { event: string; created_at: string; consent_version: string | null };
 type Directory = { items: Broker[]; consent: string; consent_version: string };
@@ -173,15 +173,29 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
     }
   }
 
-  const callbacks = directory.items.filter(broker => broker.callback_url);
+  const [brokerId, setBrokerId] = useState(directory.items[0]?.id ?? "");
+  const broker = directory.items.find(item => item.id === brokerId);
+  const callbackUrl = broker?.callback_registration_url;
   return <Dialog title="Broker Callback & Postback URLs" close={() => { if (!busy) close(); }}>
+    <label>Broker<select value={brokerId} disabled={busy} onChange={event => {
+      setBrokerId(event.target.value);
+      setUrl("");
+      setMessage("");
+      setError("");
+    }}>
+      {directory.items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+    </select></label>
+    {broker && <p><a href={broker.docs} target="_blank" rel="noreferrer">{broker.name} API documentation</a></p>}
     <h3>Callback URL</h3>
-    {callbacks.length ? callbacks.map(broker => <div key={broker.id}>
-      <label>{broker.name}<input readOnly value={broker.callback_url ?? ""} /></label>
-      <button type="button" onClick={() => void copy(broker.callback_url ?? "")}>Copy callback URL</button>
-    </div>) : <p>No hosted broker callback is configured. Token-based connections use the broker’s own login flow.</p>}
+    {callbackUrl ? <div>
+      <p>{broker.callback_url ? "Hosted authorization is configured." : "Register this exact HTTPS URL in Upstox Developer Apps. A GNK administrator must configure the app credentials before hosted authorization can start."}</p>
+      <label>Upstox callback URL<input readOnly value={callbackUrl} /></label>
+      <button type="button" onClick={() => void copy(callbackUrl)}>Copy callback URL</button>
+    </div> : <p>{broker?.available
+      ? "This GNK connection uses the broker’s token flow. No GNK callback is required."
+      : "Hosted broker callback unavailable in GNK."}</p>}
     <h3>Postback URL</h3>
-    {directory.items.some(broker => broker.postback_supported) ? <>
+    {broker?.postback_supported ? <>
       <p>Generate a private URL for your DhanHQ client ID and register it in Dhan Web when generating the access token. The URL expires after 30 days. Generating another URL for the same ID replaces the old one.</p>
       <form onSubmit={generate}>
         <label>DhanHQ client ID<input name="client_id" type="text" inputMode="numeric" pattern="[0-9]{1,30}" required /></label>
@@ -193,7 +207,7 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
       </>}
       {accounts.filter(account => account.broker === "dhan" && connected(account)).map(account =>
         <button key={account.id} type="button" onClick={() => void check(account)}>Check last delivery · {account.client_id}</button>)}
-    </> : <p>No postback integration is enabled.</p>}
+    </> : <p>Postback receiver unavailable for this broker in GNK.</p>}
     {message && <p role="status">{message}</p>}
     {error && <p role="alert">{error}</p>}
   </Dialog>;

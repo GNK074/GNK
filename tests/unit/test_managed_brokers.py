@@ -341,3 +341,17 @@ def test_dhan_postback_rotation_and_owner_bound_delivery(workspace, monkeypatch)
 
     assert alice.post(BASE + '/accounts/test-dhan/disconnect').status_code == 200
     assert bob.post(path, json=body).status_code == 404
+
+
+def test_upstox_registration_url_is_available_before_hosted_approval(workspace, monkeypatch):
+    _, browser = workspace
+    alice = browser('alice')
+    monkeypatch.setattr(settings, 'broker_upstox_oauth_key', '')
+    result = alice.get(BASE).json()
+    upstox = next(row for row in result['items'] if row['id'] == 'upstox')
+    assert upstox['callback_registration_url'] == 'https://example.test/api/v1/brokers/upstox/callback'
+    assert upstox['callback_url'] is None and not upstox['oauth']
+    assert alice.post(BASE + '/upstox/authorize', json=DETAILS).status_code == 404
+    monkeypatch.setattr(settings, 'frontend_url', 'http://localhost:8080')
+    items = alice.get(BASE).json()['items']
+    assert not any(row['callback_registration_url'] for row in items)
