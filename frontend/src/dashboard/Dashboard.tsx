@@ -3,7 +3,7 @@ import { Blocks, Cable, ShieldCheck } from "lucide-react";
 import { api } from "../services/api";
 import type { User } from "../store/session";
 
-export function Dashboard({ user, notify }: { user: User; notify: (message: string) => void }) {
+export function Dashboard({ user, notify, hidePaper = false }: { user: User; notify: (message: string) => void; hidePaper?: boolean }) {
   const [summary, setSummary] = useState<any>(null);
   useEffect(() => {
     api("/dashboard").then(setSummary).catch((error) => notify(error.message));
@@ -22,7 +22,7 @@ export function Dashboard({ user, notify }: { user: User; notify: (message: stri
       <div className="stats">
         {[
           ["Connected brokers", summary ? String(count) : "—", count > 0 ? "Individual credentials verified" : "Connect your own account", Cable],
-          ["Research strategies", summary ? String(summary.strategies.length) : "—", "Saved paper research strategies", Blocks],
+          ...(!hidePaper ? [["Research strategies", summary ? String(summary.strategies.length) : "—", "Saved paper research strategies", Blocks]] : []),
           ["Execution controls", summary ? (summary.live_trading ? "Configured" : "Locked") : "—", "Account and risk checks apply", ShieldCheck],
         ].map(([label, value, sub, Icon]: any) => (
           <article key={label}>
