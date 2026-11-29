@@ -44,6 +44,12 @@ Prefix `/api/v1/brokers`, matching the existing cookie path and GNK API client. 
 
 See the generated FastAPI schema in a development environment for payload definitions. The callback is omitted from interactive API documentation.
 
+## Production connection rollout
+
+The central production profile at /opt/GNK/.env enables Broker Management with the allowlist `dhan,zerodha,upstox`. This makes the three implemented profile connection flows available to signed-in users. The other seven entries remain Coming Soon. Live trading stays disabled. Upstox uses manual token verification when hosted OAuth is unconfigured.
+
+To return to directory-only mode, clear `BROKER_MANAGEMENT_APPROVED` in the private production profile and recreate the API container with the production Compose files. Verify the running directory and public health endpoint after changing the allowlist. Keep the production profile and broker credentials outside Git.
+
 ## Staging and rollback
 
 1. Use a clean checkout containing the feature commit. Build the API and frontend using the existing repository deployment instructions.
