@@ -9,7 +9,7 @@ The Tradevia dashboard was unavailable through the public fetch. The implementat
 ## Architecture and security
 
 1. The authenticated workspace loads a ten-broker directory and owner-scoped connection records. The feature and enabled integrations are opt-in configuration. Availability means an operator allowlisted a coded integration.
-2. A connection needs versioned consent, GNK password and fresh GNK authenticator code. The broker profile must establish the expected user ID and a usable expiry before credentials are stored. Dhan supplies its token validity. Kite and Upstox use their documented daily cutoff estimates, with manual rechecks never extending the recorded cutoff. Display timezone is Asia/Kolkata.
+2. A connection needs versioned consent, the signed-in GNK session, and CSRF proof. The broker profile must establish the expected user ID and a usable expiry before credentials are stored. Dhan supplies its token validity. Kite and Upstox use their documented daily cutoff estimates, with manual rechecks never extending the recorded cutoff. Display timezone is Asia/Kolkata.
 3. Manual tokens enter via request bodies. Managed account responses expose a masked ID, sanitized segment and permission labels, timestamps, and health state. The store uses the existing MultiFernet encryption keyring and records the key version. Credential envelopes bind the owner and account. PostgreSQL row policies and explicit owner predicates apply to accounts and events. Global broker identity uniqueness uses a SHA-256 account identifier fingerprint and returns a generic conflict.
 4. Optional Upstox hosted authorization uses the broker's authorization-code flow. Redis stores an encrypted, expiring ticket keyed by a hash of state and the random Secure HttpOnly browser cookie. GETDEL atomically consumes the ticket. The callback rechecks the originating GNK session, provider configuration and selected account. Server-side exchange and profile verification precede persistence. The callback redirects to a fixed relative path with a result and, on success, an opaque GNK record ID.
 5. Account checks use bounded upstream timeouts and Redis rate limits. Disconnect clears the local credential and default transactionally, then attempts Kite or Upstox API-session revocation. DhanHQ users can manage their tokens through Dhan Web. A failed revocation leaves the account disconnected and tells the user to revoke manually. Remove clears the fingerprint and nickname and retains the audit events. No order, position or strategy action is performed.
@@ -28,7 +28,7 @@ Use a separate staging database and Redis instance. Apply GNK's existing secret-
 
 ## API
 
-Prefix `/api/v1/brokers`, matching the existing cookie path and GNK API client. Authenticated mutations use GNK's CSRF header. Connect, reconnect, account preferences and removal take the current GNK password and authenticator code. Disconnect and bulk disconnect use the signed-in GNK session and CSRF protection without a second credential prompt. Account IDs are GNK IDs.
+Prefix `/api/v1/brokers`, matching the existing cookie path and GNK API client. Authenticated mutations use GNK's CSRF header. Account preferences and removal take the current GNK password and authenticator code. Connect, reconnect, hosted authorization and disconnect use the signed-in GNK session and CSRF protection. Account IDs are GNK IDs.
 
 | Method and path | Operation |
 | --- | --- |
@@ -44,6 +44,12 @@ Prefix `/api/v1/brokers`, matching the existing cookie path and GNK API client. 
 | GET `/upstox/callback` | Consume browser-bound state and verify an Upstox session |
 
 See the generated FastAPI schema in a development environment for payload definitions. The callback is omitted from interactive API documentation.
+
+## Broker Callback & Postback URLs
+
+The Broker Management dialog displays the exact Upstox callback when hosted authorization is configured. DhanHQ manual tokens do not use a GNK callback. Generate a private DhanHQ postback URL for your client ID, then register it in Dhan Web when generating the access token. The URL expires in 30 days and regeneration replaces it for that user and client ID. A delivery is accepted only for a verified, active matching connection. GNK records the arrival time and does not update orders from the unsigned postback.
+
+The callback and postback URLs serve different purposes. The postback URL contains a secret in its path. Redact that path at every ingress and disable raw request logging in the application server. The GNK production HTTPS virtual host skips access logging for postbacks and the Upstox callback on both listeners. Verify with a synthetic request path before enabling delivery. Reload or recreate the Compose Nginx service when deploying the logging change.
 
 ## Production connection rollout
 

@@ -14,7 +14,7 @@ from redis import RedisError
 from sqlalchemy.orm import Session
 
 from app.brokers.management import (
-    CONSENT_VERSION, ConnectionDetails, Proof, approved, authenticate_action, connect, feature, lookup, router,
+    CONSENT_VERSION, ConnectionDetails, Input, approved, connect, feature, lookup, router,
 )
 from app.core.config import SECRET, digest, expired, now, settings
 from app.database.session import db
@@ -27,7 +27,7 @@ CALLBACK = '/api/v1/brokers/upstox/callback'
 BROWSER_COOKIE = '__Secure-gnk-broker-oauth'
 
 
-class Start(Proof):
+class Start(Input):
     client_id: str = Field(min_length=1, max_length=100)
     nickname: str = Field(default='', max_length=80)
     account_id: str | None = Field(default=None, max_length=36)
@@ -62,7 +62,7 @@ def authorize(data: Start, request: Request, response: Response, user=Depends(au
                             audience='gnk-web', issuer='gnk-api')
     except jwt.InvalidTokenError:
         raise HTTPException(401, 'Please sign in again') from None
-    authenticate_action(request, s, user, data)
+    limit(request, 'broker-connect', user.id)
     state = secrets.token_urlsafe(32)
     browser = secrets.token_urlsafe(32)
     ttl = settings.broker_callback_state_ttl_seconds

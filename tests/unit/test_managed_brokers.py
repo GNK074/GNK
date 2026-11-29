@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.brokers import management as broker, management_oauth as oauth
+from app.brokers import management as broker, management_oauth as oauth, postbacks
 from app.brokers.dhan import account_snapshot
 from app.brokers.individual.verifiers import UpstoxVerifier
 from app.core.config import now, settings
@@ -38,6 +38,7 @@ def workspace(monkeypatch):
     app = FastAPI()
     app.include_router(broker.router)
     app.include_router(account_snapshot.router)
+    app.include_router(postbacks.router)
     app.include_router(inbox)
     app.dependency_overrides[db] = session
     monkeypatch.setattr(settings, 'broker_management_enabled', True)
@@ -49,6 +50,8 @@ def workspace(monkeypatch):
     monkeypatch.setattr(broker, 'step_up', lambda *args: None)
     monkeypatch.setattr(oauth, 'limit', lambda *args: None)
     monkeypatch.setattr(oauth, 'cache', fakeredis.FakeRedis())
+    monkeypatch.setattr(postbacks, 'limit', lambda *args: None)
+    monkeypatch.setattr(postbacks, 'cache', fakeredis.FakeRedis())
 
     def profile(request):
         assert request.method == 'GET' and str(request.url) == 'https://api.upstox.com/v2/user/profile'
@@ -82,7 +85,7 @@ BASE = '/api/v1/brokers'
 PROOF = {'current_password': 'test-password', 'code': '123456'}
 DETAILS = {'client_id': 'ABCD1234', 'nickname': 'Personal', 'consent_accepted': True,
            'consent_version': broker.CONSENT_VERSION}
-PAYLOAD = dict(PROOF, **DETAILS, broker='upstox', credentials={'access_token': 'test-provider-token'})
+PAYLOAD = dict(**DETAILS, broker='upstox', credentials={'access_token': 'test-provider-token'})
 
 
 def test_owner_mfa_routes_encryption_and_revoke(workspace, monkeypatch):
@@ -147,7 +150,7 @@ def test_expired_and_disabled_are_reported(workspace, monkeypatch):
 def oauth_state(client):
     from urllib.parse import parse_qs, urlsplit
 
-    response = client.post(BASE + '/upstox/authorize', json=dict(PROOF, **DETAILS))
+    response = client.post(BASE + '/upstox/authorize', json=DETAILS)
     assert response.status_code == 200
     assert 'HttpOnly' in response.headers['set-cookie'] and 'Secure' in response.headers['set-cookie']
     return parse_qs(urlsplit(response.json()['authorization_url']).query)['state'][0]
@@ -197,11 +200,14 @@ def test_real_step_up_rejects_a_reused_code(workspace, monkeypatch):
         user.password = hasher.hash('test-password')
         user.mfa_enabled = True
         user.mfa_secret = encrypt(secret)
-    payload = dict(PAYLOAD, code=totp(secret, int(time.time() // 30)))
-    bad = alice.post(BASE + '/accounts', json=dict(payload, current_password='wrong'))
-    assert bad.status_code == 401
-    assert alice.post(BASE + '/accounts', json=payload).status_code == 201
-    reused = alice.post(BASE + '/accounts', json=payload)
+    created = alice.post(BASE + '/accounts', json=PAYLOAD)
+    assert created.status_code == 201
+    path = BASE + '/accounts/' + created.json()['id']
+    payload = {'nickname': 'Edited', 'current_password': 'test-password',
+               'code': totp(secret, int(time.time() // 30))}
+    assert alice.patch(path, json=dict(payload, current_password='wrong')).status_code == 401
+    assert alice.patch(path, json=payload).status_code == 200
+    reused = alice.patch(path, json=payload)
     assert reused.status_code == 401
     assert 'already been used' in reused.text
 
@@ -299,3 +305,39 @@ def test_bulk_disconnect_clears_only_the_signed_in_users_connections(workspace, 
     with factory() as s:
         assert s.get(broker.Account, 'alice-dhan').default_slot is None
         assert s.get(broker.Account, 'bob-upstox').ciphertext is not None
+
+
+def test_dhan_postback_rotation_and_owner_bound_delivery(workspace, monkeypatch):
+    from urllib.parse import urlsplit
+
+    from app.core.config import digest
+
+    factory, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan')
+    alice, bob = browser('alice'), browser('bob')
+    client_id = '1234567787'
+    endpoint = BASE + '/dhan/postback-url'
+    assert alice.post(endpoint, json={'client_id': client_id}, headers={'X-CSRF-Token': 'wrong'}).status_code == 403
+    first = alice.post(endpoint, json={'client_id': client_id})
+    assert first.status_code == 200
+    old_path = urlsplit(first.json()['url']).path
+    path = urlsplit(alice.post(endpoint, json={'client_id': client_id}).json()['url']).path
+    assert path != old_path and path.startswith('/api/broker/postback/')
+    body = {'dhanClientId': client_id, 'orderId': 'private-field'}
+    assert bob.post(path, json=body).status_code == 404
+
+    with factory.begin() as s:
+        s.add(broker.Account(id='test-dhan', user_id='alice', broker='dhan', status='CONNECTED',
+                             broker_identity=digest(client_id), masked_client_id='••••7787',
+                             expires_at=now() + timedelta(hours=1)))
+    assert bob.post(old_path, json=body).status_code == 404
+    assert bob.post(path, json={'dhanClientId': '555'}).status_code == 404
+    assert bob.post(path, content=b'x' * 17000).status_code == 413
+    assert bob.post(path, json=body).status_code == 204
+    assert not any(b'private-field' in (postbacks.cache.get(key) or b'') for key in postbacks.cache.keys())
+    status_route = BASE + '/accounts/test-dhan/postback-status'
+    assert alice.get(status_route).json()['last_received_at']
+    assert bob.get(status_route).status_code == 404
+
+    assert alice.post(BASE + '/accounts/test-dhan/disconnect').status_code == 200
+    assert bob.post(path, json=body).status_code == 404

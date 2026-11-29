@@ -5,7 +5,7 @@ import { api } from "../services/api";
 import "./broker-management.css";
 
 type Setup = { portal: string; steps: string[]; fields: { name: string; label: string; secret: boolean }[] };
-type Broker = { id: string; name: string; docs: string; available: boolean; oauth: boolean; setup: Setup | null };
+type Broker = { id: string; name: string; docs: string; available: boolean; oauth: boolean; callback_url: string | null; postback_supported: boolean; setup: Setup | null };
 type Account = { id: string; broker: string; name: string; client_id: string; nickname: string; status: string; is_default: boolean; expires_at: string | null; verified_at: string | null; created_at: string; profile: { segments?: string[]; products?: string[]; order_types?: string[] } };
 type Event = { event: string; created_at: string; consent_version: string | null };
 type Directory = { items: Broker[]; consent: string; consent_version: string };
@@ -61,7 +61,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
       if (selected.oauth) {
         const result = await api("/brokers/upstox/authorize", "POST", {
           client_id: form.get("client_id"), nickname, account_id: original?.id,
-          consent_version: directory.consent_version, consent_accepted: consent, ...proof(form),
+          consent_version: directory.consent_version, consent_accepted: consent,
         });
         window.location.assign(result.authorization_url);
         return;
@@ -69,7 +69,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
       const path = original ? "/brokers/accounts/" + original.id + "/reconnect" : "/brokers/accounts";
       setCompleted(await api(path, "POST", {
         broker: selected.id, client_id: form.get("client_id"), nickname, credentials,
-        consent_version: directory.consent_version, consent_accepted: consent, ...proof(form),
+        consent_version: directory.consent_version, consent_accepted: consent,
       }));
       saved();
     } catch (failure) {
@@ -113,12 +113,11 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
         <button className="button" type="button" disabled={!consent} onClick={() => setStep(4)}>Continue</button></div>
     </>}
     {step === 4 && setup && <form onSubmit={submit}>
-      <p>{selected?.oauth ? "Confirm your GNK identity to continue to Upstox." : "Sign in on your broker’s website to obtain the token, then enter it here along with your GNK verification."}</p>
+      <p>{selected?.oauth ? "Continue to Upstox to authorize the connection." : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
       {!selected?.oauth && <a href={setup.portal} target="_blank" rel="noreferrer">Open {selected?.name} portal</a>}
       {setup.fields.filter(field => !selected?.oauth || field.name === "client_id").map(field => <label key={field.name}>{field.label}
         <input name={field.name} required autoComplete="off" type={field.secret ? "password" : "text"} maxLength={field.name === "client_id" ? 100 : 4096} />
       </label>)}
-      <ProofFields />
       <div className="broker-actions"><button type="button" onClick={() => setStep(3)}>Back</button>
         <button className="button" type="submit" disabled={busy}>{selected?.oauth ? "Continue to Upstox" : "Verify connection"}</button></div>
     </form>}
@@ -126,6 +125,77 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
       <p>{completed.name} account {completed.client_id} was verified.</p>
       <button className="button" type="button" onClick={close}>Done</button>
     </div> : <p role="status">Checking your account with {selected?.name}…</p>)}
+  </Dialog>;
+}
+
+function BrokerUrls({ directory, accounts, close }: { directory: Directory; accounts: Account[]; close: () => void }) {
+  const [url, setUrl] = useState("");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function generate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const clientId = new FormData(event.currentTarget).get("client_id");
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      const result = await api("/brokers/dhan/postback-url", "POST", { client_id: clientId });
+      setUrl(result.url);
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copy(value: string) {
+    setMessage("");
+    setError("");
+    try {
+      await navigator.clipboard.writeText(value);
+      setMessage("URL copied.");
+    } catch {
+      setError("Copy the URL directly from the field.");
+    }
+  }
+
+  async function check(account: Account) {
+    setError("");
+    setMessage("");
+    try {
+      const result = await api("/brokers/accounts/" + encodeURIComponent(account.id) + "/postback-status");
+      setMessage(result.last_received_at ? "Last DhanHQ delivery for " + account.client_id + " · " + date(result.last_received_at)
+        : "No DhanHQ postback received for " + account.client_id + " yet.");
+    } catch (failure) {
+      setError((failure as Error).message);
+    }
+  }
+
+  const callbacks = directory.items.filter(broker => broker.callback_url);
+  return <Dialog title="Broker Callback & Postback URLs" close={() => { if (!busy) close(); }}>
+    <h3>Callback URL</h3>
+    {callbacks.length ? callbacks.map(broker => <div key={broker.id}>
+      <label>{broker.name}<input readOnly value={broker.callback_url ?? ""} /></label>
+      <button type="button" onClick={() => void copy(broker.callback_url ?? "")}>Copy callback URL</button>
+    </div>) : <p>No hosted broker callback is configured. Token-based connections use the broker’s own login flow.</p>}
+    <h3>Postback URL</h3>
+    {directory.items.some(broker => broker.postback_supported) ? <>
+      <p>Generate a private URL for your DhanHQ client ID and register it in Dhan Web when generating the access token. The URL expires after 30 days. Generating another URL for the same ID replaces the old one.</p>
+      <form onSubmit={generate}>
+        <label>DhanHQ client ID<input name="client_id" type="text" inputMode="numeric" pattern="[0-9]{1,30}" required /></label>
+        <button type="submit" disabled={busy}>{busy ? "Generating…" : "Generate postback URL"}</button>
+      </form>
+      {url && <>
+        <label>Private DhanHQ postback URL<input readOnly value={url} /></label>
+        <button type="button" onClick={() => void copy(url)}>Copy postback URL</button>
+      </>}
+      {accounts.filter(account => account.broker === "dhan" && connected(account)).map(account =>
+        <button key={account.id} type="button" onClick={() => void check(account)}>Check last delivery · {account.client_id}</button>)}
+    </> : <p>No postback integration is enabled.</p>}
+    {message && <p role="status">{message}</p>}
+    {error && <p role="alert">{error}</p>}
   </Dialog>;
 }
 
@@ -137,6 +207,7 @@ export function BrokerManagement() {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
+  const [urlsOpen, setUrlsOpen] = useState(false);
   const [wizard, setWizard] = useState<Account | true>();
   const [action, setAction] = useState<Action>();
   const [history, setHistory] = useState<{ account: Account; rows: Event[] }>();
@@ -204,6 +275,7 @@ export function BrokerManagement() {
         <button type="button" disabled={!!busy} onClick={() => void run("refresh", refresh)}>Refresh status</button>
         {accounts.some(account => account.status !== "DISCONNECTED") &&
           <button type="button" disabled={!!busy} onClick={() => { setDialogError(""); setAction({ kind: "disconnect-all" }); }}>Disconnect all</button>}
+        <button type="button" onClick={() => setUrlsOpen(true)}>Callback &amp; Postback URLs</button>
         <button className="button" type="button" onClick={() => setWizard(true)}>Add Broker</button>
       </div>}
     </header>
@@ -254,6 +326,7 @@ export function BrokerManagement() {
         </article>)}
       </div>
     </>}
+    {directory && urlsOpen && <BrokerUrls directory={directory} accounts={accounts} close={() => setUrlsOpen(false)} />}
     {directory && wizard && <Wizard directory={directory} original={wizard === true ? undefined : wizard}
       close={() => setWizard(undefined)} saved={() => void refresh().catch(failure => setError(failure.message))} />}
     {history && <Dialog title={"Connection history · " + history.account.name} close={() => setHistory(undefined)}>

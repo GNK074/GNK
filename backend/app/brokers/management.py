@@ -69,10 +69,6 @@ class ConnectionDetails(Input):
     consent_accepted: Literal[True]
 
 
-class Connection(ConnectionDetails, Proof):
-    pass
-
-
 class Preferences(Proof):
     nickname: str = Field(max_length=80)
     make_default: bool = False
@@ -197,11 +193,14 @@ def connect(s, user_id, data, account=None, accepted_at=None):
 
 @router.get('', dependencies=[Depends(feature)])
 def directory(user=Depends(auth)):
-    from app.brokers.management_oauth import oauth_ready
+    from app.brokers.management_oauth import oauth_ready, redirect_uri
+    from app.brokers.postbacks import postback_ready
 
     return {'consent': CONSENT, 'consent_version': CONSENT_VERSION, 'items': [
         {'id': broker, 'name': name, 'docs': docs, 'available': approved(broker),
          'oauth': broker == 'upstox' and oauth_ready(),
+         'callback_url': redirect_uri() if broker == 'upstox' and oauth_ready() else None,
+         'postback_supported': broker == 'dhan' and postback_ready(),
          'setup': SETUP[broker] if approved(broker) else None}
         for broker, (name, docs) in DIRECTORY.items()
     ]}
@@ -215,8 +214,8 @@ def accounts(user=Depends(auth), s: Session = Depends(db)):
 
 
 @router.post('/accounts', status_code=201, dependencies=[Depends(feature)])
-def create(data: Connection, request: Request, user=Depends(auth), s: Session = Depends(db)):
-    authenticate_action(request, s, user, data)
+def create(data: ConnectionDetails, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    limit(request, 'broker-connect', user.id)
     return connect(s, user.id, data)
 
 
@@ -227,9 +226,9 @@ def get_account(account_id: str, user=Depends(auth), s: Session = Depends(db)):
 
 
 @router.post('/accounts/{account_id}/reconnect', dependencies=[Depends(feature)])
-def reconnect(account_id: str, data: Connection, request: Request, user=Depends(auth), s: Session = Depends(db)):
+def reconnect(account_id: str, data: ConnectionDetails, request: Request, user=Depends(auth), s: Session = Depends(db)):
     lookup(s, user.id, account_id)
-    authenticate_action(request, s, user, data)
+    limit(request, 'broker-connect', user.id)
     return connect(s, user.id, data, lookup(s, user.id, account_id, lock=True))
 
 
