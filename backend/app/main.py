@@ -1,3 +1,5 @@
+from app.brokers import management_oauth
+from app.brokers.management import router as managed_brokers
 from app.brokers.dhan import models as dhan_models
 from app.portfolio import models as portfolio_models
 from app.trade_details import models as trade_detail_models
@@ -39,6 +41,7 @@ async def headers(request, call_next):
         response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
     return response
 app.include_router(approvals)
+app.include_router(managed_brokers)
 app.include_router(execution)
 app.include_router(paper)
 app.include_router(mfa)

@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     enable_mfa: bool = False
     secure_cookies: bool = False
     https_only: bool = False
+    broker_management_enabled: bool = False
+    broker_management_approved: str = ''
+    broker_upstox_oauth_key: str = ''
+    broker_upstox_oauth_secret: SecretStr = SecretStr('')
     individual_broker_setup_enabled: bool = False
     broker_egress_ip: str = ''
     trading_enabled: bool = False

@@ -10,6 +10,21 @@ class VerifiedSession:
     credentials:dict=field(repr=False)
     expires_at:datetime | None=None
     expiry_basis:str='local_session_deadline'
+    profile:dict=field(default_factory=dict)
+
+
+def profile_capabilities(segments, details=None):
+    details = details or {}
+    def safe_labels(values):
+        if not isinstance(values, list):
+            return []
+        return [item.strip() for item in values[:30] if isinstance(item, str) and 0 < len(item.strip()) <= 32
+                and all(character.isascii() and (character.isalnum() or character in ' /_-') for character in item)]
+    return {
+        'segments': safe_labels(segments),
+        'products': safe_labels(details.get('products')),
+        'order_types': safe_labels(details.get('order_types')),
+    }
 
 class ValidationError(ValueError):pass
 
@@ -50,21 +65,25 @@ class DhanVerifier(ProfileVerifier):
             expiry=expiry.astimezone(timezone.utc)
             if expiry<=datetime.now(timezone.utc):raise ValueError()
         except Exception:raise ValidationError('Dhan did not return a usable future token expiry') from None
-        return VerifiedSession(account,{'access_token':c['access_token']},expiry,'broker_reported')
+        segment = d.get('activeSegment')
+        return VerifiedSession(account,{'access_token':c['access_token']},expiry,'broker_reported',
+                               profile_capabilities(segment.split(',') if isinstance(segment, str) else []))
 
 class ZerodhaVerifier(ProfileVerifier):
     def validate(self,c):
         response=self.request('GET','https://api.kite.trade/user/profile',headers={'X-Kite-Version':'3','Authorization':'token '+c['api_key']+':'+c['access_token']})
         if response.get('status')!='success':raise ValidationError('Zerodha rejected this API session')
         account=identity(response.get('data',{}).get('user_id'))
-        return VerifiedSession(account,{'api_key':c['api_key'],'access_token':c['access_token']},session_deadline(6),'documented_daily_boundary')
+        return VerifiedSession(account,{'api_key':c['api_key'],'access_token':c['access_token']},session_deadline(6),'documented_daily_boundary',
+                               profile_capabilities(response['data'].get('exchanges'), response['data']))
 
 class UpstoxVerifier(ProfileVerifier):
     def validate(self,c):
         response=self.request('GET','https://api.upstox.com/v2/user/profile',headers={'Authorization':'Bearer '+c['access_token']})
         d=response.get('data',{})
         if response.get('status')!='success' or d.get('is_active') is not True:raise ValidationError('Upstox account is not active or token is invalid')
-        return VerifiedSession(identity(d.get('user_id')),{'access_token':c['access_token']},session_deadline(3,30),'documented_daily_boundary')
+        return VerifiedSession(identity(d.get('user_id')),{'access_token':c['access_token']},session_deadline(3,30),'documented_daily_boundary',
+                               profile_capabilities(d.get('exchanges'), d))
 
 class FyersVerifier(ProfileVerifier):
     def validate(self,c):

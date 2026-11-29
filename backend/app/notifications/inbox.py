@@ -9,6 +9,10 @@ from app.security.authentication import auth
 router = APIRouter(prefix='/api/v1/notifications')
 
 MESSAGES = {
+    'broker_connected': 'A broker account was connected.',
+    'broker_connection_failed': 'A broker profile verification failed.',
+    'broker_credentials_updated': 'Broker API credentials were replaced.',
+    'broker_disconnected': 'A broker account was disconnected.',
     'email_verified': 'Your email address was verified.',
     'password_changed': 'Your account password changed.',
     'password_reset': 'Your account password was reset.',

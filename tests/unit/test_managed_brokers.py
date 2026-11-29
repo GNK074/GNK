@@ -1,0 +1,218 @@
+from datetime import timedelta
+
+import fakeredis
+import httpx
+import pytest
+from fastapi import FastAPI, Response
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.brokers import management as broker, management_oauth as oauth
+from app.brokers.individual.verifiers import UpstoxVerifier
+from app.core.config import now, settings
+from app.database.session import db
+from app.models.identity import Audit, LoginSession, User
+from app.notifications.inbox import router as inbox
+from app.security.authentication import cookies
+
+
+@pytest.fixture
+def workspace(monkeypatch):
+    engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
+    for model in (User, LoginSession, Audit, broker.Account, broker.Event):
+        model.__table__.create(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    with factory.begin() as s:
+        for name in ('alice', 'bob'):
+            s.add(User(id=name, email=name + '@example.test', password='fixture', name=name, verified=True))
+            s.add(LoginSession(id=name, user_id=name, refresh_hash=name, csrf=name, agent='test',
+                               expires=now() + timedelta(minutes=15), mfa_complete=True))
+
+    def session():
+        with factory() as s:
+            yield s
+
+    app = FastAPI()
+    app.include_router(broker.router)
+    app.include_router(inbox)
+    app.dependency_overrides[db] = session
+    monkeypatch.setattr(settings, 'broker_management_enabled', True)
+    monkeypatch.setattr(settings, 'broker_management_approved', 'upstox')
+    monkeypatch.setattr(settings, 'frontend_url', 'https://example.test')
+    monkeypatch.setattr(settings, 'broker_upstox_oauth_key', 'mock-app')
+    monkeypatch.setattr(settings, 'broker_upstox_oauth_secret', broker.SecretStr('mock-secret'))
+    monkeypatch.setattr(broker, 'limit', lambda *args: None)
+    monkeypatch.setattr(broker, 'step_up', lambda *args: None)
+    monkeypatch.setattr(oauth, 'limit', lambda *args: None)
+    monkeypatch.setattr(oauth, 'cache', fakeredis.FakeRedis())
+
+    def profile(request):
+        assert request.method == 'GET' and str(request.url) == 'https://api.upstox.com/v2/user/profile'
+        token = request.headers['Authorization']
+        if token == 'Bearer timeout':
+            raise httpx.ReadTimeout('private upstream details')
+        if token == 'Bearer throttled':
+            return httpx.Response(429, json={'error': 'private upstream details'})
+        if token != 'Bearer test-provider-token':
+            return httpx.Response(401)
+        return httpx.Response(200, json={'status': 'success', 'data': {'user_id': 'ABCD1234', 'is_active': True}})
+
+    monkeypatch.setitem(broker.VERIFIERS, 'upstox', lambda: UpstoxVerifier(transport=httpx.MockTransport(profile)))
+
+    def browser(name):
+        client = TestClient(app, base_url='https://example.test')
+        with factory() as s:
+            response = Response()
+            cookies(response, s.get(User, name), s.get(LoginSession, name), 'fixture-refresh')
+        for header in response.headers.getlist('set-cookie'):
+            key, value = header.split(';')[0].split('=', 1)
+            client.cookies.set(key, value, path='/api/v1')
+        client.headers['X-CSRF-Token'] = name
+        return client
+
+    yield factory, browser
+    engine.dispose()
+
+
+BASE = '/api/v1/brokers'
+PROOF = {'current_password': 'test-password', 'code': '123456'}
+DETAILS = {'client_id': 'ABCD1234', 'nickname': 'Personal', 'consent_accepted': True,
+           'consent_version': broker.CONSENT_VERSION}
+PAYLOAD = dict(PROOF, **DETAILS, broker='upstox', credentials={'access_token': 'test-provider-token'})
+
+
+def test_owner_mfa_routes_encryption_and_revoke(workspace, monkeypatch):
+    factory, browser = workspace
+    alice, bob = browser('alice'), browser('bob')
+    assert len(alice.get(BASE).json()['items']) == 10
+    assert alice.post(BASE + '/accounts', headers={'X-CSRF-Token': 'wrong'}, json=PAYLOAD).status_code == 403
+    response = alice.post(BASE + '/accounts', json=PAYLOAD)
+    assert response.status_code == 201
+    assert 'test-provider-token' not in response.text
+    account = response.json()
+    assert account['client_id'] == '••••1234'
+    path = BASE + '/accounts/' + account['id']
+    assert bob.get(path).status_code == 404
+    assert bob.get(path + '/history').status_code == 404
+    assert bob.get(BASE + '/accounts').json() == {'items': []}
+    assert bob.post(BASE + '/accounts', json=PAYLOAD).status_code == 409
+    assert alice.post(path + '/validate').status_code == 200
+    assert alice.patch(path, json=dict(PROOF, nickname='Primary', make_default=True)).json()['is_default']
+    assert alice.get(path + '/history').json()['items'][-1]['consent_version'] == broker.CONSENT_VERSION
+    assert 'A broker account was connected.' in alice.get('/api/v1/notifications').text
+    with factory() as s:
+        stored = s.get(broker.Account, account['id'])
+        assert stored.ciphertext and 'test-provider-token' not in stored.ciphertext
+        with pytest.raises(ValueError):
+            broker.open_credentials('bob', stored.id, stored.ciphertext)
+    monkeypatch.setattr(broker, 'revoke_upstox', lambda token: 'revoked' if token == 'test-provider-token' else 'failed')
+    assert alice.post(path + '/disconnect', json=PROOF).json() == {'status': 'DISCONNECTED', 'revocation': 'revoked'}
+    assert alice.post(path + '/validate').status_code == 409
+    with factory() as s:
+        stored = s.get(broker.Account, account['id'])
+        assert stored.ciphertext is None and stored.default_slot is None
+    assert alice.request('DELETE', path, json=PROOF).status_code == 200
+    assert alice.get(path).status_code == 404
+
+
+@pytest.mark.parametrize('token', ['invalid', 'timeout', 'throttled'])
+def test_failed_provider_verification_does_not_create_account(workspace, token):
+    factory, browser = workspace
+    response = browser('alice').post(BASE + '/accounts', json=dict(PAYLOAD, credentials={'access_token': token}))
+    assert response.status_code == 422
+    assert 'private upstream details' not in response.text
+    with factory() as s:
+        assert s.scalar(select(broker.Account)) is None
+
+
+def test_expired_and_disabled_are_reported(workspace, monkeypatch):
+    factory, browser = workspace
+    alice = browser('alice')
+    account = alice.post(BASE + '/accounts', json=PAYLOAD).json()
+    path = BASE + '/accounts/' + account['id']
+    with factory.begin() as s:
+        s.get(broker.Account, account['id']).expires_at = now() - timedelta(seconds=1)
+    assert alice.get(path + '/health').json()['status'] == 'SESSION_EXPIRED'
+    assert alice.post(path + '/validate').status_code == 409
+    monkeypatch.setattr(settings, 'broker_management_approved', '')
+    assert alice.get(path).json()['status'] == 'DISABLED'
+
+
+def oauth_state(client):
+    from urllib.parse import parse_qs, urlsplit
+
+    response = client.post(BASE + '/upstox/authorize', json=dict(PROOF, **DETAILS))
+    assert response.status_code == 200
+    assert 'HttpOnly' in response.headers['set-cookie'] and 'Secure' in response.headers['set-cookie']
+    return parse_qs(urlsplit(response.json()['authorization_url']).query)['state'][0]
+
+
+def test_oauth_browser_binding_and_replay(workspace, monkeypatch):
+    _, browser = workspace
+    alice, bob = browser('alice'), browser('bob')
+    exchanged = []
+    monkeypatch.setattr(oauth, 'exchange', lambda record, code: exchanged.append(code) or 'test-provider-token')
+    state = oauth_state(alice)
+    path = BASE + '/upstox/callback'
+    location = lambda client, **query: client.get(path, params=query, follow_redirects=False).headers['location']
+    assert location(bob, state=state, code='code').endswith('=failed')
+    assert location(alice, state='x' * 43, code='code').endswith('=failed')
+    assert '?broker_auth=connected&account=' in location(alice, state=state, code='code')
+    assert location(alice, state=state, code='code').endswith('=failed')
+    assert exchanged == ['code']
+
+
+def test_oauth_cancel_and_revoked_gnk_session(workspace, monkeypatch):
+    factory, browser = workspace
+    alice = browser('alice')
+    path = BASE + '/upstox/callback'
+    state = oauth_state(alice)
+    assert alice.get(path, params={'state': state, 'error': 'access_denied'}, follow_redirects=False).headers['location'].endswith('=cancelled')
+    state = oauth_state(alice)
+    with factory.begin() as s:
+        s.get(LoginSession, 'alice').revoked = True
+    assert alice.get(path, params={'state': state, 'code': 'code'}, follow_redirects=False).headers['location'].endswith('=failed')
+
+
+def test_real_step_up_rejects_a_reused_code(workspace, monkeypatch):
+    import time
+
+    from app.security.authentication import hasher
+    from app.security.encryption import encrypt
+    from app.security.mfa import totp
+    from app.security.mfa_recovery import step_up
+
+    factory, browser = workspace
+    alice = browser('alice')
+    monkeypatch.setattr(broker, 'step_up', step_up)
+    secret = 'JBSWY3DPEHPK3PXP'
+    with factory.begin() as s:
+        user = s.get(User, 'alice')
+        user.password = hasher.hash('test-password')
+        user.mfa_enabled = True
+        user.mfa_secret = encrypt(secret)
+    payload = dict(PAYLOAD, code=totp(secret, int(time.time() // 30)))
+    bad = alice.post(BASE + '/accounts', json=dict(payload, current_password='wrong'))
+    assert bad.status_code == 401
+    assert alice.post(BASE + '/accounts', json=payload).status_code == 201
+    reused = alice.post(BASE + '/accounts', json=payload)
+    assert reused.status_code == 401
+    assert 'already been used' in reused.text
+
+
+def test_oauth_expired_ticket_never_exchanges_a_code(workspace, monkeypatch):
+    _, browser = workspace
+    alice = browser('alice')
+    state = oauth_state(alice)
+    keys = oauth.cache.keys('broker:upstox:*')
+    assert len(keys) == 1 and oauth.cache.ttl(keys[0]) > 0
+    oauth.cache.pexpire(keys[0], 0)
+
+    def unexpected_exchange(*args):
+        pytest.fail('Expired OAuth ticket must not reach the broker')
+
+    monkeypatch.setattr(oauth, 'exchange', unexpected_exchange)
+    response = alice.get(BASE + '/upstox/callback', params={'state': state, 'code': 'code'}, follow_redirects=False)
+    assert response.headers['location'].endswith('=failed')

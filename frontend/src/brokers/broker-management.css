@@ -1,0 +1,24 @@
+.broker-management { display: grid; gap: 1.25rem; min-width: 0; }
+.broker-heading, .broker-dialog header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; }
+.broker-heading h1, .broker-dialog h2, .broker-cards h2, .broker-cards h3 { margin: 0; }
+.broker-heading p, .broker-muted, .broker-summary dt, .broker-accounts dt { color: var(--muted); }
+.broker-summary, .broker-cards { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); margin: 0; }
+.broker-accounts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+.broker-summary > div, .broker-cards > article, .broker-empty { background: var(--surface); border: 1px solid var(--border); border-radius: .85rem; padding: 1rem; }
+.broker-cards article { display: grid; align-content: start; gap: .55rem; }
+.broker-cards p, .broker-summary dd { margin: 0; }
+.broker-summary dd { font-size: 1.7rem; font-weight: 700; }
+.broker-empty { text-align: center; padding: 2rem 1rem; }
+.broker-accounts dl { display: grid; grid-template-columns: auto 1fr; gap: .4rem .8rem; }
+.broker-accounts dd { margin: 0; }
+.broker-status { text-transform: capitalize; color: var(--accent); }
+.broker-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.broker-dialog { color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 1rem; padding: 1.25rem; width: min(44rem, calc(100% - 2rem)); max-height: 88vh; }
+.broker-dialog::backdrop { background: #101322ac; }
+.broker-dialog label, .broker-dialog form { display: grid; gap: .55rem; }
+.broker-dialog .broker-check { display: flex; align-items: center; margin-block: 1rem; }
+.broker-dialog input:not([type="checkbox"]) { min-width: 0; width: 100%; }
+.broker-dialog .broker-cards { margin-top: 1rem; }
+.broker-dialog li + li { margin-top: .5rem; }
+.broker-dialog a { color: var(--accent); }
+.broker-management button:disabled, .broker-dialog button:disabled { opacity: .55; cursor: not-allowed; }

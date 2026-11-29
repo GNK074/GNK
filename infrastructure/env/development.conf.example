@@ -35,3 +35,9 @@ STARTUP_CONNECTIVITY_CHECK=true
 # Set only after verifying provider tick-size units for the permitted NSE EQ scope.
 
 # Requires registered personal application and exact HTTPS callback registration.
+
+# Broker Management is off until reviewed. List lowercase broker IDs only after approval.
+BROKER_MANAGEMENT_ENABLED=false
+BROKER_MANAGEMENT_APPROVED=
+BROKER_UPSTOX_OAUTH_KEY=
+# Supply BROKER_UPSTOX_OAUTH_SECRET through the runtime secret manager.

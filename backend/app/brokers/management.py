@@ -1,0 +1,328 @@
+"""Authenticated broker management. All provider calls are profile-only."""
+from datetime import timedelta, timezone
+from types import SimpleNamespace
+from typing import Literal
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.brokers.individual.catalog import SETUP
+from app.brokers.individual.verifiers import VERIFIERS, ValidationError
+from app.brokers.management_models import ManagedBrokerAccount as Account, ManagedBrokerEvent as Event
+from app.core.config import digest, ident, now, settings
+from app.database.session import db
+from app.models.identity import Audit
+from app.security.authentication import auth, limit
+from app.security.encryption import open_credentials, seal_credentials
+from app.security.mfa_recovery import step_up
+
+router = APIRouter(prefix='/api/v1/brokers', tags=['Broker Management'])
+CONSENT_VERSION = 'broker-profile-v1'
+CONSENT = (
+    'I authorize GNK Algo to store my encrypted API credentials and verify my broker account identity and session. '
+    'Broker terms apply to my API use. Trading carries financial risk. This connection is for profile checks. '
+    'Disconnecting erases GNK’s stored credentials. GNK attempts to revoke the Upstox session. For other brokers, revoke the session in the broker portal.'
+)
+DIRECTORY = {
+    'dhan': ('DhanHQ', SETUP['dhan']['docs']),
+    'zerodha': ('Zerodha Kite', SETUP['zerodha']['docs']),
+    'upstox': ('Upstox', SETUP['upstox']['docs']),
+    'angelone': ('Angel One', SETUP['angelone']['docs']),
+    'fyers': ('FYERS', SETUP['fyers']['docs']),
+    'groww': ('Groww', 'https://groww.in/trade-api/docs'),
+    '5paisa': ('5paisa', SETUP['5paisa']['docs']),
+    'aliceblue': ('Alice Blue', 'https://ant.aliceblueonline.com/'),
+    'kotakneo': ('Kotak Neo', 'https://www.kotaksecurities.com/trading-tools/api/'),
+    'shoonya': ('Shoonya', 'https://shoonya.com/api-documentation'),
+}
+PROFILE_ADAPTERS = {'dhan', 'zerodha', 'upstox'}
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+
+class Proof(Input):
+    current_password: SecretStr = Field(min_length=1, max_length=256)
+    code: SecretStr = Field(min_length=6, max_length=6)
+
+
+class BrokerCredentials(Input):
+    access_token: SecretStr = Field(min_length=1, max_length=4096)
+    api_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+
+
+class ConnectionDetails(Input):
+    broker: str = Field(max_length=30)
+    client_id: str = Field(min_length=1, max_length=100)
+    nickname: str = Field(default='', max_length=80)
+    credentials: BrokerCredentials
+    consent_version: Literal['broker-profile-v1']
+    consent_accepted: Literal[True]
+
+
+class Connection(ConnectionDetails, Proof):
+    pass
+
+
+class Preferences(Proof):
+    nickname: str = Field(max_length=80)
+    make_default: bool = False
+
+
+def approved(broker):
+    return broker in PROFILE_ADAPTERS and broker in {item.strip() for item in settings.broker_management_approved.split(',')}
+
+
+def feature():
+    if not settings.broker_management_enabled:
+        raise HTTPException(404, 'Broker Management is unavailable')
+
+
+def lookup(s, user_id, account_id, lock=False):
+    query = select(Account).where(Account.id == account_id, Account.user_id == user_id, Account.removed_at.is_(None))
+    account = s.scalar(query.with_for_update() if lock else query)
+    if account is None:
+        raise HTTPException(404, 'Broker account was not found')
+    return account
+
+
+def utc(value):
+    return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value
+
+
+def status(account):
+    if account.status == 'DISCONNECTED':
+        return account.status
+    if not approved(account.broker):
+        return 'DISABLED'
+    if account.expires_at:
+        remaining = utc(account.expires_at) - now()
+        if remaining <= timedelta():
+            return 'SESSION_EXPIRED'
+        if account.status == 'CONNECTED' and remaining <= timedelta(hours=1):
+            return 'SESSION_EXPIRING'
+    return account.status
+
+
+def public(account):
+    return {
+        'id': account.id, 'broker': account.broker, 'name': DIRECTORY[account.broker][0],
+        'client_id': account.masked_client_id, 'nickname': account.nickname,
+        'status': status(account), 'is_default': account.default_slot == 1,
+        'expires_at': utc(account.expires_at), 'verified_at': utc(account.verified_at),
+        'created_at': utc(account.created_at), 'profile': account.profile,
+    }
+
+
+def event(s, account, name, consent=None, timestamp=None):
+    s.add(Event(account_id=account.id, user_id=account.user_id, event=name,
+                consent_version=consent, created_at=timestamp or now()))
+    if name in {'connected', 'connection_failed', 'credentials_updated', 'disconnected'}:
+        s.add(Audit(user_id=account.user_id, event='broker_' + name))
+
+
+def verify(broker, credentials):
+    try:
+        session = VERIFIERS[broker]().validate(credentials)
+        if session.account_identifier != credentials['client_id'] or not session.expires_at or session.expires_at <= now():
+            raise ValidationError()
+        return session
+    except (ValidationError, KeyError, TypeError, ValueError, AttributeError):
+        raise HTTPException(422, 'The broker profile could not be verified. Check the account ID and token, or try again later.') from None
+
+
+def authenticate_action(request, s, user, proof):
+    limit(request, 'broker-sensitive', user.id)
+    proof_values = SimpleNamespace(current_password=proof.current_password.get_secret_value(),
+                                   code=proof.code.get_secret_value())
+    step_up(s, user, proof_values)
+    # Consume the authenticator counter even when later broker verification fails.
+    s.commit()
+
+
+def connect(s, user_id, data, account=None, accepted_at=None):
+    accepted_at = accepted_at or now()
+    if not approved(data.broker):
+        raise HTTPException(409, 'This broker integration is not available')
+    if account and data.broker != account.broker:
+        raise HTTPException(422, 'The broker cannot be changed')
+    required = {field['name'] for field in SETUP[data.broker]['fields']} - {'client_id'}
+    credentials = {key: value.get_secret_value().strip() for key, value in data.credentials.model_dump(exclude_none=True).items()}
+    client_id = data.client_id.strip()
+    if required != credentials.keys() or not client_id or any(not value or len(value) > 4096 or not value.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in value) for value in credentials.values()):
+        raise HTTPException(422, 'Enter all required broker credentials')
+    try:
+        verified = verify(data.broker, dict(credentials, client_id=client_id))
+    except HTTPException:
+        if account:
+            event(s, account, 'connection_failed')
+        else:
+            s.add(Audit(user_id=user_id, event='broker_connection_failed'))
+        s.commit()
+        raise
+    identity = digest(verified.account_identifier)
+    if account and identity != account.broker_identity:
+        raise HTTPException(422, 'Reconnect using the original broker account')
+    creating = account is None
+    if creating:
+        account = Account(id=ident(), user_id=user_id, broker=data.broker, broker_identity=identity,
+                          masked_client_id='••••' + (client_id[-4:] if len(client_id) > 4 else ''))
+        s.add(account)
+    account.nickname = data.nickname.strip()
+    account.status = 'CONNECTED'
+    account.verified_at = now()
+    account.profile = verified.profile
+    account.expires_at = verified.expires_at
+    account.ciphertext = seal_credentials(user_id, account.id, dict(verified.credentials, client_id=client_id))
+    account.key_version = settings.encryption_key_version
+    try:
+        s.flush()
+        event(s, account, 'consent_accepted', CONSENT_VERSION, accepted_at)
+        event(s, account, 'connected' if creating else 'credentials_updated')
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409, 'This broker account cannot be registered again') from None
+    return public(account)
+
+
+@router.get('', dependencies=[Depends(feature)])
+def directory(user=Depends(auth)):
+    from app.brokers.management_oauth import oauth_ready
+
+    return {'consent': CONSENT, 'consent_version': CONSENT_VERSION, 'items': [
+        {'id': broker, 'name': name, 'docs': docs, 'available': approved(broker),
+         'oauth': broker == 'upstox' and oauth_ready(),
+         'setup': SETUP[broker] if approved(broker) else None}
+        for broker, (name, docs) in DIRECTORY.items()
+    ]}
+
+
+@router.get('/accounts', dependencies=[Depends(feature)])
+def accounts(user=Depends(auth), s: Session = Depends(db)):
+    rows = s.scalars(select(Account).where(Account.user_id == user.id, Account.removed_at.is_(None))
+                     .order_by(Account.created_at.desc()))
+    return {'items': [public(account) for account in rows]}
+
+
+@router.post('/accounts', status_code=201, dependencies=[Depends(feature)])
+def create(data: Connection, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    authenticate_action(request, s, user, data)
+    return connect(s, user.id, data)
+
+
+@router.get('/accounts/{account_id}', dependencies=[Depends(feature)])
+@router.get('/accounts/{account_id}/health', dependencies=[Depends(feature)])
+def get_account(account_id: str, user=Depends(auth), s: Session = Depends(db)):
+    return public(lookup(s, user.id, account_id))
+
+
+@router.post('/accounts/{account_id}/reconnect', dependencies=[Depends(feature)])
+def reconnect(account_id: str, data: Connection, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    lookup(s, user.id, account_id)
+    authenticate_action(request, s, user, data)
+    return connect(s, user.id, data, lookup(s, user.id, account_id, lock=True))
+
+
+@router.post('/accounts/{account_id}/validate', dependencies=[Depends(feature)])
+def validate(account_id: str, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    limit(request, 'broker-check', user.id)
+    account = lookup(s, user.id, account_id, lock=True)
+    if status(account) in {'DISABLED', 'DISCONNECTED', 'SESSION_EXPIRED'}:
+        raise HTTPException(409, 'Reconnect an available broker before checking its session')
+    try:
+        credentials = open_credentials(user.id, account.id, account.ciphertext)
+    except Exception:
+        raise HTTPException(503, 'Stored credentials are unavailable. Reconnect to replace them.') from None
+    try:
+        verified = verify(account.broker, credentials)
+    except HTTPException:
+        account.status = 'CONNECTION_FAILED'
+        event(s, account, 'connection_failed')
+        s.commit()
+        raise
+    account.expires_at = min(utc(account.expires_at), verified.expires_at)
+    account.verified_at = now()
+    account.status = 'CONNECTED'
+    account.profile = verified.profile
+    event(s, account, 'verified')
+    s.commit()
+    return public(account)
+
+
+@router.patch('/accounts/{account_id}', dependencies=[Depends(feature)])
+def update_preferences(account_id: str, data: Preferences, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    lookup(s, user.id, account_id)
+    authenticate_action(request, s, user, data)
+    if data.make_default:
+        s.execute(update(Account).where(Account.user_id == user.id, Account.default_slot == 1).values(default_slot=None))
+    account = lookup(s, user.id, account_id, lock=True)
+    account.nickname = data.nickname.strip()
+    if data.make_default:
+        if status(account) not in {'CONNECTED', 'SESSION_EXPIRING'}:
+            raise HTTPException(409, 'Verify this broker before making it the default')
+        account.default_slot = 1
+    event(s, account, 'preferences_updated')
+    try:
+        s.commit()
+    except IntegrityError:
+        s.rollback()
+        raise HTTPException(409, 'The default changed concurrently. Refresh and try again.') from None
+    return public(account)
+
+
+@router.post('/accounts/{account_id}/disconnect', dependencies=[Depends(feature)])
+@router.delete('/accounts/{account_id}', dependencies=[Depends(feature)])
+def disconnect(account_id: str, data: Proof, request: Request, user=Depends(auth), s: Session = Depends(db)):
+    lookup(s, user.id, account_id)
+    authenticate_action(request, s, user, data)
+    account = lookup(s, user.id, account_id, lock=True)
+    revoke_credentials = None
+    if account.broker == 'upstox' and account.ciphertext:
+        try:
+            revoke_credentials = open_credentials(user.id, account.id, account.ciphertext)
+        except Exception:
+            pass
+    account.ciphertext = account.key_version = account.expires_at = account.default_slot = None
+    account.status = 'DISCONNECTED'
+    account.profile = {}
+    if request.method == 'DELETE':
+        account.removed_at = now()
+        account.broker_identity = None
+        account.masked_client_id = '••••'
+        account.nickname = ''
+    event(s, account, 'removed' if account.removed_at else 'disconnected')
+    s.commit()
+    revocation = 'manual'
+    if revoke_credentials:
+        revocation = revoke_upstox(revoke_credentials.get('access_token', ''))
+        event(s, account, 'broker_revoked' if revocation == 'revoked' else 'broker_revocation_failed')
+        s.commit()
+    return {'status': 'REMOVED' if account.removed_at else 'DISCONNECTED', 'revocation': revocation}
+
+
+def revoke_upstox(token):
+    try:
+        with httpx.Client(timeout=8, follow_redirects=False) as client:
+            response = client.delete('https://api.upstox.com/v2/logout',
+                                     headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'})
+            response.raise_for_status()
+            if response.json().get('data') is True:
+                return 'revoked'
+    except (httpx.HTTPError, ValueError, AttributeError):
+        pass
+    return 'failed'
+
+
+@router.get('/accounts/{account_id}/history', dependencies=[Depends(feature)])
+def history(account_id: str, user=Depends(auth), s: Session = Depends(db)):
+    lookup(s, user.id, account_id)
+    rows = s.scalars(select(Event).where(Event.user_id == user.id, Event.account_id == account_id)
+                     .order_by(Event.created_at.desc(), Event.id.desc()).limit(50))
+    return {'items': [{'event': row.event, 'consent_version': row.consent_version, 'created_at': utc(row.created_at)}
+                      for row in rows]}

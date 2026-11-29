@@ -22,12 +22,14 @@ import {
   ShieldCheck,
   Activity,
   BriefcaseBusiness,
+  Landmark,
 } from "lucide-react";
 import { api, SESSION_ENDED_KEY } from "../services/api";
 import type { Theme, User } from "../store/session";
 import { Logo } from "../components/Logo";
 import { Landing } from "../pages/Landing";
 import { Auth } from "../pages/Auth";
+import { BrokerManagement } from "../brokers/BrokerManagement";
 import { NativePortfolio } from "../portfolio/NativePortfolio";
 import { LiveTrading, tradingModules } from "../strategies/LiveTrading";
 import { IndexTicker } from "../market/IndexTicker";
@@ -56,6 +58,16 @@ export function App() {
   }
   const loc = useLocation(),
     nav = useNavigate();
+  const brokers = loc.pathname === "/user/brokers" || loc.pathname === "/user/brokers/";
+  const [brokerManagementAvailable, setBrokerManagementAvailable] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setBrokerManagementAvailable(false);
+    if (user) api("/brokers").then(() => {
+      if (active) setBrokerManagementAvailable(true);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [user?.id]);
   const portfolio = loc.pathname === "/user/portfolio";
   const tradingRoot = loc.pathname === "/user/trading";
   const tradingModule = tradingRoot
@@ -136,7 +148,7 @@ export function App() {
   if (loading)
     return <div className="loading">GNK ALGO · Loading workspace…</div>;
   if (/^\/markets(?:\/|$)/.test(loc.pathname) ||
-      /^\/user\/(broker-and-exchanges|brokers|dhan|strategies|security|settings|live-orders)(?:\/|$)/.test(loc.pathname) ||
+      /^\/user\/(broker-and-exchanges|dhan|strategies|security|settings|live-orders)(?:\/|$)/.test(loc.pathname) ||
       loc.pathname.startsWith("/tradedetails/")) {
     return <Navigate to={user ? "/user/dashboard" : "/login"} replace />;
   }
@@ -215,6 +227,10 @@ export function App() {
                 aria-current={portfolio ? "page" : undefined}>
                 <BriefcaseBusiness size={19} aria-hidden="true" /> Portfolio
               </Link>
+              {brokerManagementAvailable && <Link to="/user/brokers" className={brokers ? "selected" : undefined}
+                aria-current={brokers ? "page" : undefined}>
+                <Landmark size={19} aria-hidden="true" /> Broker Management
+              </Link>}
               {user.role !== "USER" && <Link to="/admin"
                 className={loc.pathname === "/admin" ? "selected" : ""}
                 aria-current={loc.pathname === "/admin" ? "page" : undefined}>
@@ -252,6 +268,7 @@ export function App() {
                 <b>
                   {loc.pathname === "/notification" ? "Notifications"
                     : loc.pathname === "/user/profile" ? "Profile"
+                    : brokers ? "Broker Management"
                     : portfolio ? "Portfolio"
                     : tradingModule ? "Trading / " + tradingModule.title
                     : loc.pathname === "/admin" ? "Administration" : loc.pathname === "/user/dashboard" ? "Dashboard" : "Overview"}
@@ -326,7 +343,7 @@ export function App() {
                 </>
               ) : (
                 <DisclosureGate key={user.id}>
-                  {portfolio ? <NativePortfolio /> : tradingModule ? <LiveTrading module={tradingModule} /> : <Dashboard user={user} notify={notify} />}
+                  {brokers ? <BrokerManagement /> : portfolio ? <NativePortfolio /> : tradingModule ? <LiveTrading module={tradingModule} /> : <Dashboard user={user} notify={notify} />}
                 </DisclosureGate>
               )}
             </div>
