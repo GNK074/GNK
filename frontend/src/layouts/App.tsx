@@ -23,6 +23,7 @@ import {
   Activity,
   BriefcaseBusiness,
   Landmark,
+  Radio,
 } from "lucide-react";
 import { api, SESSION_ENDED_KEY } from "../services/api";
 import type { Theme, User } from "../store/session";
@@ -31,6 +32,7 @@ import { Landing } from "../pages/Landing";
 import { Auth } from "../pages/Auth";
 import { BrokerManagement } from "../brokers/BrokerManagement";
 import { NativePortfolio } from "../portfolio/NativePortfolio";
+import { LiveTradingStatus } from "../strategies/LiveTradingStatus";
 import { LiveTrading, tradingModules } from "../strategies/LiveTrading";
 import { IndexTicker } from "../market/IndexTicker";
 import { Dashboard } from "../dashboard/Dashboard";
@@ -68,6 +70,7 @@ export function App() {
     }).catch(() => {});
     return () => { active = false; };
   }, [user?.id]);
+  const liveTrading = loc.pathname.replace(/\/$/, "") === "/user/trading/live";
   const portfolio = loc.pathname === "/user/portfolio";
   const tradingRoot = loc.pathname === "/user/trading";
   const tradingModule = tradingRoot
@@ -210,7 +213,7 @@ export function App() {
                 aria-current={loc.pathname === "/user/dashboard" ? "page" : undefined}>
                 <LayoutDashboard size={19} aria-hidden="true" /> Dashboard
               </Link>
-              <Link to="/user/trading" className={tradingModule ? "trading-parent is-active" : "trading-parent"}>
+              <Link to="/user/trading" className={tradingModule || liveTrading ? "trading-parent is-active" : "trading-parent"}>
                 <Activity size={19} aria-hidden="true" /> Trading
               </Link>
               <div className="gnk-trading-subnav" role="group" aria-label="Trading modules">
@@ -222,6 +225,10 @@ export function App() {
                     <Icon size={17} aria-hidden="true" /> {module.title}
                   </Link>;
                 })}
+                <Link to="/user/trading/live" className={liveTrading ? "selected" : undefined}
+                  aria-current={liveTrading ? "page" : undefined}>
+                  <Radio size={17} aria-hidden="true" /> Live Trading
+                </Link>
               </div>
               <Link to="/user/portfolio" className={portfolio ? "selected" : undefined}
                 aria-current={portfolio ? "page" : undefined}>
@@ -270,6 +277,7 @@ export function App() {
                     : loc.pathname === "/user/profile" ? "Profile"
                     : brokers ? "Broker Management"
                     : portfolio ? "Portfolio"
+                    : liveTrading ? "Trading / Live Trading"
                     : tradingModule ? "Trading / " + tradingModule.title
                     : loc.pathname === "/admin" ? "Administration" : loc.pathname === "/user/dashboard" ? "Dashboard" : "Overview"}
                   {loc.pathname === "/user/dashboard" && <span className="workspace-spark workspace-spark-delayed" aria-hidden="true"> ✳</span>}
@@ -343,7 +351,7 @@ export function App() {
                 </>
               ) : (
                 <DisclosureGate key={user.id}>
-                  {brokers ? <BrokerManagement /> : portfolio ? <NativePortfolio /> : tradingModule ? <LiveTrading module={tradingModule} /> : <Dashboard user={user} notify={notify} />}
+                  {liveTrading ? <LiveTradingStatus brokerManagementAvailable={brokerManagementAvailable} /> : brokers ? <BrokerManagement /> : portfolio ? <NativePortfolio /> : tradingModule ? <LiveTrading module={tradingModule} /> : <Dashboard user={user} notify={notify} />}
                 </DisclosureGate>
               )}
             </div>
