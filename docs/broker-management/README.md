@@ -50,6 +50,12 @@ The central production profile at /opt/GNK/.env enables Broker Management with t
 
 To return to directory-only mode, clear `BROKER_MANAGEMENT_APPROVED` in the private production profile and recreate the API container with the production Compose files. Verify the running directory and public health endpoint after changing the allowlist. Keep the production profile and broker credentials outside Git.
 
+## DhanHQ account synchronization
+
+Trading and Portfolio show a separate DhanHQ breakdown. Sync all refreshes orders, positions, fills, holdings, and fund limits for the selected connected Dhan account. The owner-scoped snapshot uses read-only broker requests and reports individual failures when other sections succeed. The paper ledger and live execution settings are independent of this view.
+
+Authenticated API: GET /api/v1/brokers/accounts/{id}/dhan-snapshot.
+
 ## Staging and rollback
 
 1. Use a clean checkout containing the feature commit. Build the API and frontend using the existing repository deployment instructions.

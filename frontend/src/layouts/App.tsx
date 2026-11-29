@@ -30,6 +30,7 @@ import type { Theme, User } from "../store/session";
 import { Logo } from "../components/Logo";
 import { Landing } from "../pages/Landing";
 import { Auth } from "../pages/Auth";
+import { DhanAccountData } from "../brokers/DhanAccountData";
 import { BrokerManagement } from "../brokers/BrokerManagement";
 import { NativePortfolio } from "../portfolio/NativePortfolio";
 import { LiveTradingStatus } from "../strategies/LiveTradingStatus";
@@ -351,6 +352,8 @@ export function App() {
                 </>
               ) : (
                 <DisclosureGate key={user.id}>
+                  {brokerManagementAvailable && (portfolio || tradingModule || liveTrading) &&
+                    <DhanAccountData initialView={portfolio ? "holdings" : "orders"} />}
                   {liveTrading ? <LiveTradingStatus brokerManagementAvailable={brokerManagementAvailable} /> : brokers ? <BrokerManagement /> : portfolio ? <NativePortfolio /> : tradingModule ? <LiveTrading module={tradingModule} /> : <Dashboard user={user} notify={notify} />}
                 </DisclosureGate>
               )}

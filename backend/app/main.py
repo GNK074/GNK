@@ -1,4 +1,5 @@
 from app.brokers import management_oauth
+from app.brokers.dhan.account_snapshot import router as dhan_account_snapshot
 from app.brokers.management import router as managed_brokers
 from app.brokers.dhan import models as dhan_models
 from app.portfolio import models as portfolio_models
@@ -42,6 +43,7 @@ async def headers(request, call_next):
     return response
 app.include_router(approvals)
 app.include_router(managed_brokers)
+app.include_router(dhan_account_snapshot)
 app.include_router(execution)
 app.include_router(paper)
 app.include_router(mfa)

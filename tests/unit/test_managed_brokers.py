@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.brokers import management as broker, management_oauth as oauth
+from app.brokers.dhan import account_snapshot
 from app.brokers.individual.verifiers import UpstoxVerifier
 from app.core.config import now, settings
 from app.database.session import db
@@ -36,6 +37,7 @@ def workspace(monkeypatch):
 
     app = FastAPI()
     app.include_router(broker.router)
+    app.include_router(account_snapshot.router)
     app.include_router(inbox)
     app.dependency_overrides[db] = session
     monkeypatch.setattr(settings, 'broker_management_enabled', True)
@@ -216,3 +218,50 @@ def test_oauth_expired_ticket_never_exchanges_a_code(workspace, monkeypatch):
     monkeypatch.setattr(oauth, 'exchange', unexpected_exchange)
     response = alice.get(BASE + '/upstox/callback', params={'state': state, 'code': 'code'}, follow_redirects=False)
     assert response.headers['location'].endswith('=failed')
+
+
+def test_dhan_snapshot_is_owner_scoped_and_read_only(workspace, monkeypatch):
+    from app.brokers.dhan.client import DhanClient
+    from app.security.encryption import seal_credentials
+
+    factory, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan')
+    monkeypatch.setattr(account_snapshot, 'limit', lambda *args: None)
+    monkeypatch.setattr(account_snapshot, 'sleep', lambda *args: None)
+    with factory.begin() as s:
+        s.add(broker.Account(id='dhan-owned', user_id='alice', broker='dhan', status='CONNECTED',
+                             masked_client_id='••••7787', expires_at=now() + timedelta(minutes=30),
+                             ciphertext=seal_credentials('alice', 'dhan-owned',
+                                                         {'client_id': 'test7787', 'access_token': 'private-token'})))
+
+    requests = []
+    def respond(request):
+        assert request.method == 'GET'
+        assert request.headers['access-token'] == 'private-token'
+        requests.append(request.url.path)
+        if request.url.path == '/v2/positions':
+            return httpx.Response(403, json={'error': 'private-error'})
+        if request.url.path == '/v2/fundlimit':
+            return httpx.Response(200, json={'availabelBalance': 42, 'dhanClientId': 'private-id'})
+        return httpx.Response(200, json=[{'tradingSymbol': 'TEST', 'accessToken': 'private-token'}])
+
+    monkeypatch.setattr(account_snapshot, 'DhanClient', lambda client_id, token: DhanClient(
+        client_id, token, transport=httpx.MockTransport(respond)))
+    path = BASE + '/accounts/dhan-owned/dhan-snapshot'
+    alice, bob = browser('alice'), browser('bob')
+    assert bob.get(path).status_code == 404
+    assert not requests
+    result = alice.get(path)
+    assert result.status_code == 200
+    assert 'private-' not in result.text
+    sections = result.json()['sections']
+    assert set(sections) == {'orders', 'positions', 'trades', 'holdings', 'funds'}
+    assert sections['holdings']['data'] == [{'tradingSymbol': 'TEST'}]
+    assert sections['funds']['data'] == {'availabelBalance': 42}
+    assert 'error' in sections['positions']
+    assert set(requests) == {'/v2/orders', '/v2/positions', '/v2/trades', '/v2/holdings', '/v2/fundlimit'}
+    with factory.begin() as s:
+        s.get(broker.Account, 'dhan-owned').expires_at = now() - timedelta(seconds=1)
+    requests.clear()
+    assert alice.get(path).status_code == 409
+    assert not requests
