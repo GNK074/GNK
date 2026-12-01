@@ -28,6 +28,18 @@ def profile_capabilities(segments, details=None):
 
 class ValidationError(ValueError):pass
 
+
+class ProfileRequestError(ValidationError):
+    def __init__(self, response=None):
+        self.response = response
+        super().__init__('Broker profile request failed')
+
+
+class UpstoxProfileError(ValidationError):
+    def __init__(self, message, status=422):
+        self.status = status
+        super().__init__(message)
+
 def session_deadline(hour,minute=0):
     current=datetime.now(ZoneInfo('Asia/Kolkata'))
     deadline=current.replace(hour=hour,minute=minute,second=0,microsecond=0)
@@ -48,6 +60,10 @@ class ProfileVerifier:
                 data=response.json()
                 if not isinstance(data,dict):raise ValueError()
                 return data
+        except httpx.HTTPStatusError as error:
+            raise ProfileRequestError(error.response) from None
+        except httpx.RequestError:
+            raise ProfileRequestError() from None
         except Exception:
             raise ValidationError('Broker authentication failed. Check your individual API credentials and token validity.') from None
 
@@ -79,11 +95,36 @@ class ZerodhaVerifier(ProfileVerifier):
 
 class UpstoxVerifier(ProfileVerifier):
     def validate(self,c):
-        response=self.request('GET','https://api.upstox.com/v2/user/profile',headers={'Authorization':'Bearer '+c['access_token']})
-        d=response.get('data',{})
-        if response.get('status')!='success' or d.get('is_active') is not True:raise ValidationError('Upstox account is not active or token is invalid')
-        return VerifiedSession(identity(d.get('user_id')),{'access_token':c['access_token']},session_deadline(3,30),'documented_daily_boundary',
-                               profile_capabilities(d.get('exchanges'), d))
+        try:
+            response = self.request('GET', 'https://api.upstox.com/v2/user/profile',
+                                    headers={'Authorization': 'Bearer ' + c['access_token'],
+                                             'Accept': 'application/json'})
+        except ProfileRequestError as error:
+            upstream = error.response
+            if upstream is None or upstream.status_code >= 500:
+                raise UpstoxProfileError('Upstox could not be reached. Try again shortly.', 503) from None
+            if upstream.status_code == 429:
+                raise UpstoxProfileError('Upstox is limiting verification requests. Try again shortly.', 429) from None
+            try:
+                inactive_segments = any(item.get('errorCode') == 'UDAPI100058'
+                                        for item in upstream.json().get('errors', []))
+            except (ValueError, TypeError, AttributeError):
+                inactive_segments = False
+            if inactive_segments:
+                raise UpstoxProfileError('Upstox reports no active trading segments. Reactivate a segment in Upstox, then reconnect.') from None
+            if upstream.status_code == 401:
+                raise UpstoxProfileError('Upstox rejected the access token. Generate a fresh Upstox API access token.') from None
+            if upstream.status_code == 403:
+                raise UpstoxProfileError('Upstox denied profile access. Use an access token with Upstox Profile API access.') from None
+            raise UpstoxProfileError('Upstox could not verify this access token.') from None
+        profile = response.get('data')
+        if response.get('status') != 'success' or not isinstance(profile, dict):
+            raise UpstoxProfileError('Upstox did not return a usable profile.')
+        if profile.get('is_active') is not True:
+            raise UpstoxProfileError('Upstox did not confirm that this account is active. Check your account status in Upstox.')
+        return VerifiedSession(identity(profile.get('user_id')), {'access_token': c['access_token']},
+                               session_deadline(3, 30), 'documented_daily_boundary',
+                               profile_capabilities(profile.get('exchanges'), profile))
 
 class FyersVerifier(ProfileVerifier):
     def validate(self,c):

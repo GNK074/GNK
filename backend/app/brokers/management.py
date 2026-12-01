@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.brokers import account_readers
 from app.brokers.individual.catalog import SETUP
-from app.brokers.individual.verifiers import VERIFIERS, ValidationError
+from app.brokers.individual.verifiers import VERIFIERS, UpstoxProfileError, ValidationError
 from app.brokers.management_models import ManagedBrokerAccount as Account, ManagedBrokerEvent as Event
 from app.core.config import digest, ident, now, settings
 from app.database.session import db
@@ -67,7 +67,7 @@ class BrokerCredentials(Input):
 
 class ConnectionDetails(Input):
     broker: str = Field(max_length=30)
-    client_id: str = Field(min_length=1, max_length=100)
+    client_id: str = Field(default='', max_length=100)
     nickname: str = Field(default='', max_length=80)
     credentials: BrokerCredentials
     consent_version: Literal['broker-profile-v2']
@@ -134,9 +134,15 @@ def event(s, account, name, consent=None, timestamp=None):
 def verify(broker, credentials):
     try:
         session = VERIFIERS[broker]().validate(credentials)
-        if session.account_identifier != credentials['client_id'] or not session.expires_at or session.expires_at <= now():
+        supplied_id = credentials['client_id']
+        if broker == 'upstox' and supplied_id and session.account_identifier.upper() != supplied_id.upper():
+            raise UpstoxProfileError('The Upstox API access token belongs to a different user ID. Enter the matching UCC or leave the optional field blank.')
+        if ((broker != 'upstox' and session.account_identifier != supplied_id)
+                or not session.expires_at or session.expires_at <= now()):
             raise ValidationError()
         return session
+    except UpstoxProfileError as error:
+        raise HTTPException(error.status, str(error)) from None
     except (ValidationError, KeyError, TypeError, ValueError, AttributeError):
         raise HTTPException(422, 'The broker profile could not be verified. Check the account ID and token, or try again later.') from None
 
@@ -159,7 +165,9 @@ def connect(s, user_id, data, account=None, accepted_at=None):
     required = {field['name'] for field in SETUP[data.broker]['fields']} - {'client_id'}
     credentials = {key: value.get_secret_value().strip() for key, value in data.credentials.model_dump(exclude_none=True).items()}
     client_id = data.client_id.strip()
-    if required != credentials.keys() or not client_id or any(not value or len(value) > 4096 or not value.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in value) for value in credentials.values()):
+    if data.broker == 'upstox' and credentials.get('access_token', '').lower().startswith('bearer '):
+        credentials['access_token'] = credentials['access_token'][7:].strip()
+    if required != credentials.keys() or (not client_id and data.broker != 'upstox') or any(not value or len(value) > 4096 or not value.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in value) for value in credentials.values()):
         raise HTTPException(422, 'Enter all required broker credentials')
     try:
         verified = verify(data.broker, dict(credentials, client_id=client_id))
@@ -170,7 +178,8 @@ def connect(s, user_id, data, account=None, accepted_at=None):
             s.add(Audit(user_id=user_id, event='broker_connection_failed'))
         s.commit()
         raise
-    identity = digest(verified.account_identifier)
+    client_id = verified.account_identifier
+    identity = digest(client_id)
     if account and identity != account.broker_identity:
         raise HTTPException(422, 'Reconnect using the original broker account')
     creating = account is None
@@ -263,7 +272,11 @@ def validate(account_id: str, request: Request, user=Depends(auth), s: Session =
         return public(account)
     try:
         verified = verify(account.broker, credentials)
-    except HTTPException:
+        if account.broker == 'upstox' and digest(verified.account_identifier) != account.broker_identity:
+            raise HTTPException(422, 'Reconnect using the original broker account')
+    except HTTPException as error:
+        if error.status_code in {429, 503}:
+            raise
         account.status = 'CONNECTION_FAILED'
         event(s, account, 'connection_failed')
         s.commit()

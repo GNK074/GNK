@@ -47,6 +47,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
   const [error, setError] = useState("");
   const names = ["Select broker", "API configuration", "Consent", "Broker authentication", "Connection verification"];
   const setup = selected?.setup;
+  const manualUpstox = selected?.id === "upstox" && !selected.oauth;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -113,10 +114,10 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
         <button className="button" type="button" disabled={!consent} onClick={() => setStep(4)}>Continue</button></div>
     </>}
     {step === 4 && setup && <form onSubmit={submit}>
-      <p>{selected?.oauth ? `Continue to ${selected.name} to authorize the connection.` : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
+      <p>{selected?.oauth ? `Continue to ${selected.name} to authorize the connection.` : manualUpstox ? "Enter a current API access token from Upstox Developer Apps. GNK can get your user ID from the verified profile." : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
       {!selected?.oauth && <a href={setup.portal} target="_blank" rel="noreferrer">Open {selected?.name} portal</a>}
-      {setup.fields.filter(field => !selected?.oauth || field.name === "client_id").map(field => <label key={field.name}>{field.label}
-        <input name={field.name} required autoComplete="off" type={field.secret ? "password" : "text"} maxLength={field.name === "client_id" ? 100 : 4096} />
+      {setup.fields.filter(field => !selected?.oauth || field.name === "client_id").map(field => <label key={field.name}>{field.label}{manualUpstox && field.name === "client_id" && " (optional UCC)"}
+        <input name={field.name} required={!manualUpstox || field.name !== "client_id"} autoComplete="off" type={field.secret ? "password" : "text"} maxLength={field.name === "client_id" ? 100 : 4096} />
       </label>)}
       <div className="broker-actions"><button type="button" onClick={() => setStep(3)}>Back</button>
         <button className="button" type="submit" disabled={busy}>{selected?.oauth ? `Continue to ${selected.name}` : "Verify connection"}</button></div>

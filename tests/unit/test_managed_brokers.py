@@ -127,11 +127,16 @@ def test_owner_mfa_routes_encryption_and_revoke(workspace, monkeypatch):
     assert alice.get(path).status_code == 404
 
 
-@pytest.mark.parametrize('token', ['invalid', 'timeout', 'throttled'])
-def test_failed_provider_verification_does_not_create_account(workspace, token):
+@pytest.mark.parametrize(('token', 'status_code', 'message'), [
+    ('invalid', 422, 'rejected the access token'),
+    ('timeout', 503, 'could not be reached'),
+    ('throttled', 429, 'limiting verification requests'),
+])
+def test_failed_provider_verification_does_not_create_account(workspace, token, status_code, message):
     factory, browser = workspace
     response = browser('alice').post(BASE + '/accounts', json=dict(PAYLOAD, credentials={'access_token': token}))
-    assert response.status_code == 422
+    assert response.status_code == status_code
+    assert message in response.json()['detail']
     assert 'private upstream details' not in response.text
     with factory() as s:
         assert s.scalar(select(broker.Account)) is None
@@ -573,3 +578,23 @@ def test_five_paisa_connects_and_reuses_exchanged_session_for_reads(workspace, m
     assert response.json()['account_id'] == account_id
     assert response.json()['snapshot']['sections']['funds']['data'] == {'availableBalance': 100}
     assert 'test-session' not in response.text
+
+
+def test_upstox_uses_verified_ucc_when_optional_field_is_blank(workspace):
+    factory, browser = workspace
+    alice = browser('alice')
+    path = BASE + '/accounts'
+    wrong = alice.post(path, json=dict(PAYLOAD, client_id='another-user'))
+    assert wrong.status_code == 422
+    assert 'different user ID' in wrong.json()['detail']
+    response = alice.post(path, json=dict(PAYLOAD, client_id='', credentials={
+        'access_token': 'Bearer test-provider-token',
+    }))
+    assert response.status_code == 201, response.text
+    account = response.json()
+    assert account['client_id'].endswith('1234')
+    assert alice.post(path + '/' + account['id'] + '/validate').status_code == 200
+    with factory() as session:
+        from app.security.encryption import open_credentials
+        row = session.get(broker.Account, account['id'])
+        assert open_credentials('alice', row.id, row.ciphertext)['client_id'] == 'ABCD1234'
