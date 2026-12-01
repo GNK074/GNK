@@ -42,3 +42,16 @@ class ManagedBrokerEvent(Base):
     event = Column(String(40), nullable=False)
     consent_version = Column(String(30))
     created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+
+
+class ManagedDhanApp(Base):
+    __tablename__ = 'managed_dhan_apps'
+    __table_args__ = (UniqueConstraint('user_id', 'client_identity'),)
+
+    id = Column(String(36), primary_key=True, default=ident)
+    user_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    client_identity = Column(String(100), nullable=False)
+    masked_client_id = Column(String(8), nullable=False)
+    nickname = Column(String(80), nullable=False)
+    ciphertext = Column(Text, nullable=False)
+    attempt_id = Column(String(64))

@@ -10,8 +10,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.brokers import management as broker, management_oauth as oauth, postbacks
-from app.brokers.dhan import account_snapshot
-from app.brokers.individual.verifiers import UpstoxVerifier
+from app.brokers.dhan import account_snapshot, managed_consent as dhan_consent
+from app.brokers.individual.verifiers import DhanVerifier, UpstoxVerifier
 from app.core.config import now, settings
 from app.database.session import db
 from app.execution.gnk_live import router as live_trading
@@ -24,7 +24,7 @@ from app.security.authentication import cookies
 @pytest.fixture
 def workspace(monkeypatch):
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
-    for model in (User, LoginSession, Audit, broker.Account, broker.Event, RiskConfiguration, PlatformControl):
+    for model in (User, LoginSession, Audit, broker.Account, broker.Event, broker.ManagedDhanApp, RiskConfiguration, PlatformControl):
         model.__table__.create(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory.begin() as s:
@@ -53,6 +53,8 @@ def workspace(monkeypatch):
     monkeypatch.setattr(broker, 'step_up', lambda *args: None)
     monkeypatch.setattr(oauth, 'limit', lambda *args: None)
     monkeypatch.setattr(oauth, 'cache', fakeredis.FakeRedis())
+    monkeypatch.setattr(dhan_consent, 'limit', lambda *args: None)
+    monkeypatch.setattr(dhan_consent, 'cache', fakeredis.FakeRedis())
     monkeypatch.setattr(postbacks, 'limit', lambda *args: None)
     monkeypatch.setattr(postbacks, 'cache', fakeredis.FakeRedis())
 
@@ -598,3 +600,105 @@ def test_upstox_uses_verified_ucc_when_optional_field_is_blank(workspace):
         from app.security.encryption import open_credentials
         row = session.get(broker.Account, account['id'])
         assert open_credentials('alice', row.id, row.ciphertext)['client_id'] == 'ABCD1234'
+
+def test_dhan_app_consent_saves_encrypted_setup_and_uses_one_time_callback(workspace, monkeypatch):
+    factory, browser = workspace
+    monkeypatch.setattr(settings, 'dhan_oauth_enabled', True)
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan')
+    alice, bob = browser('alice'), browser('bob')
+    calls = []
+
+    def dhan_request(method, path, query, credentials):
+        assert credentials == {'client_id': '12345678', 'app_id': 'fixture-key', 'app_secret': 'fixture-secret'}
+        calls.append((method, path, query))
+        if method == 'POST':
+            return {'status': 'success', 'consentAppId': 'fixture-consent'}
+        return {'dhanClientId': '12345678', 'accessToken': 'fixture-access-token'}
+
+    def profile(request):
+        assert request.url.path == '/v2/profile'
+        assert request.headers['access-token'] == 'fixture-access-token'
+        return httpx.Response(200, json={'dhanClientId': '12345678', 'tokenValidity': (now() + timedelta(hours=1)).isoformat()})
+
+    monkeypatch.setattr(dhan_consent, 'dhan_request', dhan_request)
+    monkeypatch.setitem(broker.VERIFIERS, 'dhan', lambda: DhanVerifier(transport=httpx.MockTransport(profile)))
+    catalog = alice.get(BASE).json()['items']
+    assert next(item for item in catalog if item['id'] == 'dhan')['app_consent_callback_url'] == 'https://example.test' + dhan_consent.CALLBACK
+    payload = {'client_id': '12345678', 'app_id': 'fixture-key', 'app_secret': 'fixture-secret', 'nickname': 'Personal'}
+    saved = alice.put(BASE + '/dhan/setup', json=payload)
+    assert saved.status_code == 200
+    assert 'fixture-key' not in saved.text and 'fixture-secret' not in saved.text and '12345678' not in saved.text
+    draft = saved.json()
+    setup_id = draft['id']
+    assert draft['status'] == 'INACTIVE'
+    assert alice.get(BASE + '/dhan/setups').json()['items'] == [draft]
+    assert bob.get(BASE + '/dhan/setups').json()['items'] == []
+    assert bob.delete(BASE + '/dhan/setup/' + setup_id).status_code == 404
+    with factory() as s:
+        setup = s.get(broker.ManagedDhanApp, setup_id)
+        assert 'fixture-secret' not in setup.ciphertext
+        assert s.scalar(select(broker.Account)) is None
+
+    consent = {'consent_accepted': True, 'consent_version': broker.CONSENT_VERSION}
+    start_url = BASE + '/dhan/setup/' + setup_id + '/authorize'
+    assert bob.post(start_url, json=consent).status_code == 404
+    assert alice.post(start_url, json=dict(consent, consent_accepted=False)).status_code == 422
+    start = alice.post(start_url, json=consent)
+    assert start.json()['authorization_url'] == 'https://auth.dhan.co/login/consentApp-login?consentAppId=fixture-consent'
+    proof_cookie = start.cookies.get(dhan_consent.COOKIE)
+    callback = dhan_consent.CALLBACK + '?tokenId=fixture-token-id'
+    assert 'broker_auth=failed' in bob.get(callback, follow_redirects=False).headers['location']
+    assert len(calls) == 1
+    completed = alice.get(callback, follow_redirects=False)
+    assert completed.status_code == 303 and 'broker_auth=connected' in completed.headers['location']
+    assert 'fixture-token-id' not in completed.headers['location']
+    assert completed.headers['referrer-policy'] == 'no-referrer'
+    alice.cookies.set(dhan_consent.COOKIE, proof_cookie, path=dhan_consent.CALLBACK)
+    assert 'broker_auth=failed' in alice.get(callback, follow_redirects=False).headers['location']
+    assert calls == [
+        ('POST', '/app/generate-consent', {'client_id': '12345678'}),
+        ('GET', '/app/consumeApp-consent', {'tokenId': 'fixture-token-id'}),
+    ]
+    account = alice.get(BASE + '/accounts').json()['items'][0]
+    assert account['status'] in {'CONNECTED', 'SESSION_EXPIRING'}
+    assert account['nickname'] == 'Personal'
+    assert alice.get(BASE + '/dhan/setups').json()['items'][0]['account_id'] == account['id']
+
+    assert alice.post(start_url, json=consent).status_code == 200
+    assert alice.post(BASE + '/accounts/' + account['id'] + '/disconnect').status_code == 200
+    assert 'broker_auth=failed' in alice.get(callback, follow_redirects=False).headers['location']
+    assert calls[-1][0] == 'POST'
+    assert alice.get(BASE + '/dhan/setups').json()['items'][0]['status'] == 'DISCONNECTED'
+    assert alice.request('DELETE', BASE + '/accounts/' + account['id'], json=PROOF).status_code == 200
+    assert alice.get(BASE + '/dhan/setups').json()['items'] == []
+
+
+def test_dhan_consent_rejects_changed_setup_and_other_broker_identity(workspace, monkeypatch):
+    _, browser = workspace
+    monkeypatch.setattr(settings, 'dhan_oauth_enabled', True)
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan')
+    calls = []
+
+    def dhan_request(method, path, query, credentials):
+        calls.append(method)
+        if method == 'POST':
+            return {'status': 'success', 'consentAppId': 'fixture-consent'}
+        return {'dhanClientId': '99999999', 'accessToken': 'fixture-access-token'}
+
+    monkeypatch.setattr(dhan_consent, 'dhan_request', dhan_request)
+    alice = browser('alice')
+    payload = {'client_id': '12345678', 'app_id': 'fixture-key', 'app_secret': 'fixture-secret'}
+    draft = alice.put(BASE + '/dhan/setup', json=payload).json()
+    start_url = BASE + '/dhan/setup/' + draft['id'] + '/authorize'
+    consent = {'consent_accepted': True, 'consent_version': broker.CONSENT_VERSION}
+    assert alice.post(start_url, json=consent).status_code == 200
+    assert alice.put(BASE + '/dhan/setup', json=dict(payload, app_secret='new-secret', setup_id=draft['id'])).status_code == 200
+    callback = dhan_consent.CALLBACK + '?tokenId=fixture-token-id'
+    assert 'broker_auth=failed' in alice.get(callback, follow_redirects=False).headers['location']
+    assert calls == ['POST']
+    assert alice.post(start_url, json=consent).status_code == 200
+    assert 'broker_auth=failed' in alice.get(callback, follow_redirects=False).headers['location']
+    assert calls == ['POST', 'POST', 'GET']
+    assert alice.get(BASE + '/accounts').json()['items'] == []
+    assert alice.delete(BASE + '/dhan/setup/' + draft['id']).json() == {'status': 'REMOVED'}
+    assert alice.get(BASE + '/dhan/setups').json()['items'] == []

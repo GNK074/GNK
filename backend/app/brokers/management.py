@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.brokers import account_readers
 from app.brokers.individual.catalog import SETUP
 from app.brokers.individual.verifiers import VERIFIERS, UpstoxProfileError, ValidationError
-from app.brokers.management_models import ManagedBrokerAccount as Account, ManagedBrokerEvent as Event
+from app.brokers.management_models import ManagedBrokerAccount as Account, ManagedBrokerEvent as Event, ManagedDhanApp
 from app.core.config import digest, ident, now, settings
 from app.database.session import db
 from app.models.identity import Audit
@@ -30,7 +30,7 @@ CONSENT_VERSION = 'broker-profile-v2'
 CONSENT = (
     'I authorize GNK Algo to store my encrypted API credentials and verify my broker account identity and session. '
     'Broker terms apply to my API use. Trading carries financial risk. This connection is for profile checks. '
-    'Disconnecting erases GNK’s stored credentials. GNK attempts to revoke Kite and Upstox API sessions. For DhanHQ, manage the token through Dhan Web.'
+    'Disconnecting erases GNK’s stored session credentials. GNK attempts to revoke Kite and Upstox API sessions. For DhanHQ, manage the token through Dhan Web.'
 )
 DIRECTORY = {
     'dhan': ('DhanHQ', SETUP['dhan']['docs']),
@@ -207,6 +207,7 @@ def connect(s, user_id, data, account=None, accepted_at=None):
 
 @router.get('', dependencies=[Depends(feature)])
 def directory(user=Depends(auth)):
+    from app.brokers.dhan.managed_consent import callback_url as dhan_callback_url
     from app.brokers.management_oauth import callback_registration_url, oauth_ready
     from app.brokers.postbacks import postback_ready
 
@@ -216,6 +217,7 @@ def directory(user=Depends(auth)):
          'callback_url': callback_registration_url(broker) if oauth_ready(broker) else None,
          'callback_registration_url': callback_registration_url(broker),
          'postback_supported': postback_ready(broker),
+         **({'app_consent_callback_url': dhan_callback_url()} if broker == 'dhan' else {}),
          'setup': SETUP[broker] if approved(broker) else None}
         for broker, (name, docs) in DIRECTORY.items()
     ]}
@@ -312,6 +314,16 @@ def update_preferences(account_id: str, data: Preferences, request: Request, use
 
 
 def clear_connection(s, account, *, remove=False):
+    if account.broker == 'dhan':
+        setup = s.scalar(select(ManagedDhanApp).where(
+            ManagedDhanApp.user_id == account.user_id,
+            ManagedDhanApp.client_identity == account.broker_identity,
+        ).with_for_update())
+        if setup:
+            if remove:
+                s.delete(setup)
+            else:
+                setup.attempt_id = None
     credentials = None
     revocation = 'not_needed'
     if account.ciphertext:
@@ -373,6 +385,8 @@ def disconnect_all(request: Request, user=Depends(auth), s: Session = Depends(db
         Account.user_id == user.id, Account.removed_at.is_(None), Account.status != 'DISCONNECTED',
     ).order_by(Account.id).with_for_update()))
     pending = [clear_connection(s, account) for account in accounts]
+    s.execute(update(ManagedDhanApp).where(ManagedDhanApp.user_id == user.id,
+                                         ManagedDhanApp.attempt_id.is_not(None)).values(attempt_id=None))
     s.commit()
     with ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(revoke, [account.broker for account in accounts], pending))

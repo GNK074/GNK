@@ -1,5 +1,19 @@
 .broker-management { display: grid; gap: 1.25rem; min-width: 0; }
-.broker-heading, .broker-dialog header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; }
+.broker-management > .broker-heading, .broker-dialog > header {
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: inherit;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+.broker-heading > div:first-child { display: block; min-width: 0; font-size: inherit; }
+.broker-heading > .broker-actions { font-size: inherit; }
 .broker-heading h1, .broker-dialog h2, .broker-cards h2, .broker-cards h3 { margin: 0; }
 .broker-heading p, .broker-muted, .broker-summary dt, .broker-accounts dt { color: var(--muted); }
 .broker-summary, .broker-cards { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); margin: 0; }
@@ -22,3 +36,21 @@
 .broker-dialog li + li { margin-top: .5rem; }
 .broker-dialog a { color: var(--accent); }
 .broker-management button:disabled, .broker-dialog button:disabled { opacity: .55; cursor: not-allowed; }
+
+.broker-setup, .broker-setup-section { display: grid; gap: .8rem; }
+.broker-setup { margin-top: 1rem; }
+.broker-setup-section { min-width: 0; padding: 1rem; border: 1px solid var(--line); border-radius: .8rem; }
+.broker-setup-section h3, .broker-setup-section p { margin: 0; }
+.broker-setup-section details > * + * { margin-top: .6rem; }
+.broker-setup-section summary { cursor: pointer; }
+
+.broker-setup .broker-check input { flex: 0 0 auto; width: 1rem; height: 1rem; margin: 0; }
+.broker-setup button:not(.button) {
+  padding: .45rem .7rem;
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  color: var(--ink);
+  background: var(--surface-2);
+}
+.broker-setup-section select { width: 100%; padding: .6rem .7rem; border: 1px solid var(--line); border-radius: .5rem; }
+.broker-setup-section .broker-status, .broker-setup-section a { color: var(--accent-strong, var(--ink)); }

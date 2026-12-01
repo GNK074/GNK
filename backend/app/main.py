@@ -1,4 +1,5 @@
 from app.brokers import management_oauth
+from app.brokers.dhan import managed_consent
 from app.brokers.postbacks import router as broker_postbacks
 from app.brokers.dhan.account_snapshot import router as dhan_account_snapshot
 from app.brokers.management import router as managed_brokers

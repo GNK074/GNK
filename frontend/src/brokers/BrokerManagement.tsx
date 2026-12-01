@@ -5,7 +5,7 @@ import { api } from "../services/api";
 import "./broker-management.css";
 
 type Setup = { portal: string; steps: string[]; fields: { name: string; label: string; secret: boolean }[] };
-type Broker = { id: string; name: string; docs: string; available: boolean; oauth: boolean; callback_url: string | null; callback_registration_url: string | null; postback_supported: boolean; setup: Setup | null };
+type Broker = { id: string; name: string; docs: string; available: boolean; oauth: boolean; callback_url: string | null; callback_registration_url: string | null; postback_supported: boolean; app_consent_callback_url?: string | null; setup: Setup | null };
 type Account = { id: string; broker: string; name: string; client_id: string; nickname: string; status: string; is_default: boolean; expires_at: string | null; verified_at: string | null; created_at: string; profile: { segments?: string[]; products?: string[]; order_types?: string[] } };
 type Event = { event: string; created_at: string; consent_version: string | null };
 type Directory = { items: Broker[]; consent: string; consent_version: string };
@@ -34,6 +34,187 @@ function ProofFields() {
 
 function proof(form: FormData) {
   return { current_password: form.get("current_password"), code: form.get("code") };
+}
+
+type DhanApp = { id: string; client_id: string; nickname: string; account_id: string | null; status: string; expires_at: string | null };
+
+function DhanSetup({ broker, directory, original, back, close }: {
+  broker: Broker; directory: Directory; original?: Account; back: () => void; close: () => void;
+}) {
+  const [apps, setApps] = useState<DhanApp[]>([]);
+  const [selection, setSelection] = useState("");
+  const [clientId, setClientId] = useState("");
+  const [postback, setPostback] = useState("");
+  const [ipStatus, setIpStatus] = useState("");
+  const [editing, setEditing] = useState(false);
+  const [confirmRemoval, setConfirmRemoval] = useState(false);
+  const [consent, setConsent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [loading, setLoading] = useState(true);
+  const app = apps.find(item => item.id === selection);
+  const callbackUrl = broker.app_consent_callback_url ?? "";
+
+  useEffect(() => {
+    let current = true;
+    api("/brokers/dhan/setups").then((result: { items: DhanApp[]; execution_ip: string }) => {
+      if (!current) return;
+      const choices = original ? result.items.filter(item => item.account_id === original.id) : result.items;
+      setApps(choices);
+      setSelection(choices.length === 1 ? choices[0].id : "");
+      setIpStatus(result.execution_ip);
+    }).catch(failure => {
+      if (current) setError(failure.message);
+    }).finally(() => {
+      if (current) setLoading(false);
+    });
+    return () => { current = false; };
+  }, [original]);
+
+  function selectApp(id: string) {
+    setSelection(id);
+    setClientId("");
+    setEditing(false);
+    setConfirmRemoval(false);
+    setConsent(false);
+    setPostback("");
+    setNotice("");
+  }
+
+  async function run(operation: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try { await operation(); }
+    catch (failure) { setError((failure as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    void run(async () => {
+      const saved: DhanApp = await api("/brokers/dhan/setup", "PUT", {
+        client_id: clientId, app_id: form.get("app_id"), app_secret: form.get("app_secret"),
+        nickname: form.get("nickname"), account_id: original?.id, setup_id: app?.id,
+      });
+      setApps(items => [...items.filter(item => item.id !== saved.id), saved]);
+      setSelection(saved.id);
+      setEditing(false);
+      setNotice("Dhan app details saved.");
+    });
+  }
+
+  function start() {
+    if (!app || !consent) return;
+    void run(async () => {
+      const result = await api("/brokers/dhan/setup/" + app.id + "/authorize", "POST", {
+        consent_accepted: consent, consent_version: directory.consent_version,
+      });
+      window.location.assign(result.authorization_url);
+    });
+  }
+
+  function remove() {
+    if (!app) return;
+    void run(async () => {
+      await api("/brokers/dhan/setup/" + app.id, "DELETE");
+      setApps(items => items.filter(item => item.id !== app.id));
+      selectApp("");
+      setNotice("Saved Dhan app removed.");
+    });
+  }
+
+  function generatePostback() {
+    void run(async () => {
+      const result = await api("/brokers/dhan/postback-url", "POST", { client_id: clientId });
+      setPostback(result.url);
+    });
+  }
+
+  function copy(value: string) {
+    void run(async () => {
+      await navigator.clipboard.writeText(value);
+      setNotice("URL copied.");
+    });
+  }
+
+  function changeClientId(value: string) {
+    setClientId(value);
+    setPostback("");
+  }
+
+  return <Dialog title={original ? "Reconnect DhanHQ" : "Set up DhanHQ"} close={() => { if (!busy) close(); }}>
+    <div className="broker-setup">
+      {error && <p role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      {loading && <p role="status">Loading Dhan setup…</p>}
+      <section className="broker-setup-section">
+        <h3>Dhan app configuration</h3>
+        {ipStatus && <p><strong>GNK execution IP</strong> · {ipStatus === "not_configured" ? "No IP configured" : "Configured in GNK · broker registration unverified"}</p>}
+        <p>Register this callback when creating your API app in Dhan Web.</p>
+        <label>Callback URL<input readOnly value={callbackUrl} /></label>
+        <div className="broker-actions">
+          <button type="button" disabled={busy} onClick={() => copy(callbackUrl)}>Copy callback URL</button>
+          <a href={broker.setup?.portal} target="_blank" rel="noreferrer">Open Dhan Web</a>
+        </div>
+        {broker.postback_supported && <details>
+          <summary>Optional postback URL</summary>
+          <p>Generating a new URL replaces the previous one for this Dhan client ID.</p>
+          <label>Dhan client ID<input value={clientId} inputMode="numeric" maxLength={30} onChange={event => changeClientId(event.target.value)} /></label>
+          <button type="button" disabled={busy || !/^[0-9]{1,30}$/.test(clientId)} onClick={generatePostback}>Generate postback URL</button>
+          {postback && <>
+            <label>Private postback URL<input readOnly value={postback} /></label>
+            <button type="button" disabled={busy} onClick={() => copy(postback)}>Copy postback URL</button>
+          </>}
+        </details>}
+      </section>
+      {!loading && <section className="broker-setup-section">
+        <h3>Save Dhan app credentials</h3>
+        {!original && apps.length > 0 && <label>Saved Dhan app
+          <select disabled={busy} value={selection} onChange={event => selectApp(event.target.value)}>
+            <option value="">Enter a new app</option>
+            {apps.map(item => <option key={item.id} value={item.id}>{item.nickname ? item.nickname + " · " : ""}{item.client_id}</option>)}
+          </select>
+        </label>}
+        {!app || editing ? <form onSubmit={save}>
+          <p>GNK stores the app credentials encrypted so you can sign in again when your token expires.</p>
+          <label>Dhan client ID<input value={clientId} required inputMode="numeric" pattern="[0-9]{1,30}" maxLength={30}
+            onChange={event => changeClientId(event.target.value)} /></label>
+          <label>App ID / API key<input name="app_id" required autoComplete="off" maxLength={512} /></label>
+          <label>App secret / API secret<input name="app_secret" type="password" required autoComplete="off" maxLength={512} /></label>
+          <label>Account nickname<input name="nickname" defaultValue={app?.nickname ?? original?.nickname} maxLength={80} /></label>
+          <div className="broker-actions">
+            <button className="button" type="submit" disabled={busy}>Save app credentials</button>
+            {app && <button type="button" disabled={busy} onClick={() => setEditing(false)}>Cancel edit</button>}
+          </div>
+        </form> : <>
+          <p>Dhan app saved for {app.client_id}.</p>
+          <div className="broker-actions">
+            <button type="button" disabled={busy} onClick={() => { setConfirmRemoval(false); setEditing(true); }}>Change app credentials</button>
+            <button type="button" disabled={busy} onClick={() => setConfirmRemoval(true)}>Remove saved app</button>
+          </div>
+          {confirmRemoval && <>
+            <p>Remove the saved app credentials? An already verified broker session can be disconnected from its account card.</p>
+            <div className="broker-actions">
+              <button type="button" disabled={busy} onClick={remove}>Confirm removal</button>
+              <button type="button" disabled={busy} onClick={() => setConfirmRemoval(false)}>Keep saved app</button>
+            </div>
+          </>}
+        </>}
+      </section>}
+      {app && !editing && !confirmRemoval && <section className="broker-setup-section">
+        <h3>Sign in to Dhan</h3>
+        <p className="broker-status">Session {formatStatus(app.status)}{app.expires_at ? " · Expires " + date(app.expires_at) : ""}</p>
+        <p>{directory.consent}</p>
+        <label className="broker-check"><input type="checkbox" checked={consent} disabled={busy}
+          onChange={event => setConsent(event.target.checked)} /> I agree to connect this account.</label>
+        <button className="button" type="button" disabled={!consent || busy} onClick={start}>Sign in to Dhan and generate token</button>
+      </section>}
+      {!original && <div className="broker-actions"><button type="button" disabled={busy} onClick={back}>Back to brokers</button></div>}
+    </div>
+  </Dialog>;
 }
 
 function Wizard({ directory, original, close, saved }: { directory: Directory; original?: Account; close: () => void; saved: () => void }) {
@@ -81,6 +262,11 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
     }
   }
 
+  if (selected?.app_consent_callback_url) {
+    return <DhanSetup broker={selected} directory={directory} original={original} close={close}
+      back={() => { setSelected(undefined); setStep(1); }} />;
+  }
+
   return <Dialog title={original ? "Reconnect broker" : "Add Broker"} close={() => { if (!busy) close(); }}>
     <p className="broker-muted">Step {step} of 5 · {names[step - 1]}</p>
     {error && <p role="alert">{error}</p>}
@@ -90,7 +276,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
         {directory.items.filter(broker => broker.name.toLowerCase().includes(query.trim().toLowerCase())).map(broker =>
           <article key={broker.id}>
             <Landmark aria-hidden="true" size={18} /><h3>{broker.name}</h3>
-            <p>{broker.available ? (broker.oauth ? "Hosted authorization" : "API token · Profile verification") : "Coming Soon"}</p>
+            <p>{broker.available ? (broker.oauth || broker.app_consent_callback_url ? "Hosted authorization" : "API token · Profile verification") : "Coming Soon"}</p>
             <a href={broker.docs} target="_blank" rel="noreferrer">API documentation</a>
             <button type="button" disabled={!broker.available} onClick={() => { setSelected(broker); setStep(2); }}>Connect</button>
           </article>)}
@@ -177,7 +363,7 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
 
   const [brokerId, setBrokerId] = useState(directory.items[0]?.id ?? "");
   const broker = directory.items.find(item => item.id === brokerId);
-  const callbackUrl = broker?.callback_registration_url;
+  const callbackUrl = broker?.app_consent_callback_url ?? broker?.callback_registration_url;
   return <Dialog title="Broker Callback & Postback URLs" close={() => { if (!busy) close(); }}>
     <label>Broker<select value={brokerId} disabled={busy} onChange={event => {
       setBrokerId(event.target.value);
@@ -189,8 +375,8 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
     </select></label>
     {broker && <p><a href={broker.docs} target="_blank" rel="noreferrer">{broker.name} API documentation</a></p>}
     <h3>Callback URL</h3>
-    {callbackUrl ? <div>
-      <p>{broker.callback_url ? "Hosted authorization is configured." : `Register this exact HTTPS URL in your ${broker.name} developer app. A GNK administrator must configure the approved app credentials to enable hosted authorization.`}</p>
+    {broker && callbackUrl ? <div>
+      <p>{broker.app_consent_callback_url ? "Register this HTTPS URL in your Dhan API app." : broker.callback_url ? "Hosted authorization is configured." : `Register this exact HTTPS URL in your ${broker.name} developer app. A GNK administrator must configure the approved app credentials to enable hosted authorization.`}</p>
       <label>{broker.name} callback URL<input readOnly value={callbackUrl} /></label>
       <button type="button" onClick={() => void copy(callbackUrl)}>Copy callback URL</button>
     </div> : <p>{broker?.available
@@ -198,7 +384,7 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
       : "Hosted broker callback unavailable in GNK."}</p>}
     <h3>Postback URL</h3>
     {broker?.postback_supported ? <>
-      <p>{broker.id === "dhan" ? "Register the private URL in Dhan Web when generating the access token."
+      <p>{broker.id === "dhan" ? "Register the private URL in Dhan Web under API settings."
         : `Register the private URL in the approved ${broker.name} developer app.`} The URL expires after 30 days. Generating another URL for the same ID replaces the old one.</p>
       <form onSubmit={generate}>
         <label>{broker.name} user ID<input name="client_id" type="text" inputMode={broker.id === "dhan" ? "numeric" : "text"} pattern={broker.id === "dhan" ? "[0-9]{1,30}" : "[A-Za-z0-9_\\-]{1,100}"} required /></label>
@@ -219,8 +405,9 @@ function BrokerUrls({ directory, accounts, close }: { directory: Directory; acco
 export function BrokerManagement() {
   const [callback] = useState(() => new URLSearchParams(window.location.search));
   const authorization = callback.get("broker_auth");
-  const authorizationBroker = callback.get("provider") === "zerodha" ? "zerodha" : "upstox";
-  const authorizationName = authorizationBroker === "zerodha" ? "Zerodha Kite" : "Upstox";
+  const provider = callback.get("provider");
+  const authorizationBroker = provider === "dhan" || provider === "zerodha" ? provider : "upstox";
+  const authorizationName = { dhan: "DhanHQ", zerodha: "Zerodha Kite", upstox: "Upstox" }[authorizationBroker];
   const [directory, setDirectory] = useState<Directory>();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [loaded, setLoaded] = useState(false);

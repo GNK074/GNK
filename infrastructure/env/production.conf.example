@@ -43,6 +43,8 @@ SMTP_PASSWORD=CONFIGURE_REAL_SMTP_PASSWORD
 # Broker Management is off until reviewed. List lowercase broker IDs only after approval.
 BROKER_MANAGEMENT_ENABLED=false
 BROKER_MANAGEMENT_APPROVED=
+# DhanHQ app consent also requires dhan in the allowlist and an HTTPS frontend.
+DHAN_OAUTH_ENABLED=false
 BROKER_UPSTOX_OAUTH_KEY=
 # Supply BROKER_UPSTOX_OAUTH_SECRET through the runtime secret manager.
 BROKER_ZERODHA_OAUTH_KEY=
