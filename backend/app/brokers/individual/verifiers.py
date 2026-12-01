@@ -2,6 +2,7 @@
 from dataclasses import dataclass,field
 from datetime import datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
+import re
 import httpx
 
 @dataclass
@@ -161,4 +162,87 @@ class IciciVerifier(ProfileVerifier):
         # Provider lifetime is not assumed. A short local deadline requires revalidation.
         return VerifiedSession(identity(data.get('idirect_userid')),{'app_key':c['app_key'],'session_token':data['session_token']},datetime.now(timezone.utc)+timedelta(hours=1),'local_one_hour_deadline')
 
-VERIFIERS={'dhan':DhanVerifier,'zerodha':ZerodhaVerifier,'upstox':UpstoxVerifier,'fyers':FyersVerifier,'angelone':AngelOneVerifier,'5paisa':FivePaisaVerifier,'icici':IciciVerifier}
+class GrowwVerifier(ProfileVerifier):
+    def validate(self, credentials):
+        token = credentials['access_token']
+        response = self.request('GET', 'https://api.groww.in/v1/user/detail', headers={
+            'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'X-API-VERSION': '1.0',
+        })
+        profile = response.get('payload')
+        if response.get('status') != 'SUCCESS' or not isinstance(profile, dict):
+            raise ValidationError('Groww rejected this API session')
+        return VerifiedSession(identity(profile.get('ucc')), {'access_token': token}, session_deadline(6),
+                               'documented_daily_boundary', profile_capabilities(profile.get('active_segments')))
+
+
+class AliceBlueVerifier(ProfileVerifier):
+    def validate(self, credentials):
+        token = credentials['access_token']
+        response = self.request('GET', 'https://a3.aliceblueonline.com/open-api/od/v1/profile', headers={
+            'Authorization': 'Bearer ' + token, 'Accept': 'application/json',
+        })
+        profiles = response.get('result')
+        if response.get('status') != 'Ok' or not isinstance(profiles, list) or len(profiles) != 1:
+            raise ValidationError('Alice Blue rejected this API session')
+        profile = profiles[0]
+        if not isinstance(profile, dict) or profile.get('accountStatus') != 'Activated':
+            raise ValidationError('Alice Blue did not confirm an active account')
+        # The provider profile authenticates the token. Its exp only bounds GNK's session lifetime.
+        import jwt
+        try:
+            expiry = jwt.decode(token, options={'verify_signature': False})['exp']
+            deadline = min(datetime.fromtimestamp(expiry, timezone.utc), datetime.now(timezone.utc) + timedelta(hours=1))
+        except (jwt.InvalidTokenError, KeyError, OSError, OverflowError, TypeError, ValueError):
+            raise ValidationError('Alice Blue did not supply a usable session expiry') from None
+        return VerifiedSession(identity(profile.get('clientId')), {'access_token': token}, deadline,
+                               'broker_expiry_capped', profile_capabilities(profile.get('exchanges'), {
+                                   'products': profile.get('products'), 'order_types': profile.get('orderComplexity'),
+                               }))
+
+
+class ShoonyaVerifier(ProfileVerifier):
+    def validate(self, credentials):
+        token = credentials['access_token']
+        response = self.request('POST', 'https://api.shoonya.com/NorenWClientAPI/UserDetails', headers={
+            'Authorization': 'Bearer ' + token, 'Content-Type': 'text/plain',
+        }, content='jData={}')
+        if response.get('stat') != 'Ok':
+            raise ValidationError('Shoonya rejected this API session')
+        products = response.get('prarr')
+        product_codes = [item.get('prd') for item in products if isinstance(item, dict)] if isinstance(products, list) else []
+        profile = profile_capabilities(response.get('exarr'), {
+            'products': product_codes, 'order_types': response.get('orarr'),
+        })
+        return VerifiedSession(identity(response.get('actid')), {'access_token': token},
+                               datetime.now(timezone.utc) + timedelta(hours=1), 'local_one_hour_deadline', profile)
+
+
+class KotakNeoVerifier(ProfileVerifier):
+    def validate(self, credentials):
+        client_id = credentials['client_id']
+        phone = credentials['mobile_number']
+        totp = credentials['totp_code']
+        if not re.fullmatch(r'[A-Za-z0-9]{2,32}', client_id) or not re.fullmatch(r'\+[1-9][0-9]{7,14}', phone) or not re.fullmatch(r'[0-9]{6}', totp):
+            raise ValidationError('Enter the Kotak UCC, phone with country code and current six-digit TOTP')
+        response = self.request('POST', 'https://mis.kotaksecurities.com/login/1.0/tradeApiLogin', headers={
+            'Authorization': credentials['access_token'], 'neo-fin-key': 'neotradeapi',
+        }, json={'ucc': client_id, 'mobileNumber': phone, 'totp': totp})
+        session = response.get('data')
+        if not isinstance(session, dict) or session.get('status') != 'success' or session.get('kType') != 'View':
+            raise ValidationError('Kotak Neo rejected this API session')
+        token = session.get('token')
+        session_id = session.get('sid')
+        if not isinstance(token, str) or not token or not isinstance(session_id, str) or not session_id:
+            raise ValidationError('Kotak Neo did not return a view session')
+        reported = session.get('ucc')
+        if isinstance(reported, str):
+            mask = ''.join('[A-Za-z0-9]' if char == '*' else re.escape(char) for char in reported)
+            if not re.fullmatch(mask, client_id, re.IGNORECASE):
+                raise ValidationError('Kotak Neo returned a different account')
+        # The provider authenticates the submitted UCC using the registered mobile
+        # and TOTP. The second step would require MPIN and grant a trade session.
+        return VerifiedSession(client_id, {'view_token': token, 'view_session_id': session_id},
+                               datetime.now(timezone.utc) + timedelta(minutes=15), 'local_view_deadline')
+
+
+VERIFIERS={'dhan':DhanVerifier,'zerodha':ZerodhaVerifier,'upstox':UpstoxVerifier,'fyers':FyersVerifier,'angelone':AngelOneVerifier,'5paisa':FivePaisaVerifier,'icici':IciciVerifier,'groww':GrowwVerifier,'aliceblue':AliceBlueVerifier,'shoonya':ShoonyaVerifier,'kotakneo':KotakNeoVerifier}

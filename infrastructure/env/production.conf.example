@@ -45,6 +45,8 @@ BROKER_MANAGEMENT_ENABLED=false
 BROKER_MANAGEMENT_APPROVED=
 # DhanHQ app consent also requires dhan in the allowlist and an HTTPS frontend.
 DHAN_OAUTH_ENABLED=false
+# Set only after the callback-only app.gnkalgo.com HTTPS route is live.
+DHAN_OAUTH_CALLBACK_URL=
 BROKER_UPSTOX_OAUTH_KEY=
 # Supply BROKER_UPSTOX_OAUTH_SECRET through the runtime secret manager.
 BROKER_ZERODHA_OAUTH_KEY=

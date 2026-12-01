@@ -38,13 +38,13 @@ DIRECTORY = {
     'upstox': ('Upstox', SETUP['upstox']['docs']),
     'angelone': ('Angel One', SETUP['angelone']['docs']),
     'fyers': ('FYERS', SETUP['fyers']['docs']),
-    'groww': ('Groww', 'https://groww.in/trade-api/docs'),
+    'groww': ('Groww', SETUP['groww']['docs']),
     '5paisa': ('5paisa', SETUP['5paisa']['docs']),
-    'aliceblue': ('Alice Blue', 'https://ant.aliceblueonline.com/'),
-    'kotakneo': ('Kotak Neo', 'https://www.kotaksecurities.com/trading-tools/api/'),
-    'shoonya': ('Shoonya', 'https://shoonya.com/api-documentation'),
+    'aliceblue': ('Alice Blue', SETUP['aliceblue']['docs']),
+    'kotakneo': ('Kotak Neo', SETUP['kotakneo']['docs']),
+    'shoonya': ('Shoonya', SETUP['shoonya']['docs']),
 }
-PROFILE_ADAPTERS = {'dhan', 'zerodha', 'upstox', '5paisa'}
+PROFILE_ADAPTERS = DIRECTORY.keys() & VERIFIERS.keys()
 
 
 class Input(BaseModel):
@@ -62,6 +62,10 @@ class BrokerCredentials(Input):
     user_id: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     encryption_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     request_token: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    app_id: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    mobile_number: SecretStr | None = Field(default=None, min_length=1, max_length=16)
+    totp_code: SecretStr | None = Field(default=None, min_length=6, max_length=6)
+    jwt_token: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     api_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
 
 
@@ -109,7 +113,8 @@ def status(account):
         remaining = utc(account.expires_at) - now()
         if remaining <= timedelta():
             return 'SESSION_EXPIRED'
-        if account.status == 'CONNECTED' and remaining <= timedelta(hours=1):
+        warning = timedelta(minutes=3) if account.broker == 'kotakneo' else timedelta(hours=1)
+        if account.status == 'CONNECTED' and remaining <= warning:
             return 'SESSION_EXPIRING'
     return account.status
 
@@ -165,6 +170,8 @@ def connect(s, user_id, data, account=None, accepted_at=None):
     required = {field['name'] for field in SETUP[data.broker]['fields']} - {'client_id'}
     credentials = {key: value.get_secret_value().strip() for key, value in data.credentials.model_dump(exclude_none=True).items()}
     client_id = data.client_id.strip()
+    if data.broker == 'kotakneo':
+        client_id = client_id.upper()
     if data.broker == 'upstox' and credentials.get('access_token', '').lower().startswith('bearer '):
         credentials['access_token'] = credentials['access_token'][7:].strip()
     if required != credentials.keys() or (not client_id and data.broker != 'upstox') or any(not value or len(value) > 4096 or not value.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in value) for value in credentials.values()):
@@ -253,6 +260,8 @@ def reconnect(account_id: str, data: ConnectionDetails, request: Request, user=D
 def validate(account_id: str, request: Request, user=Depends(auth), s: Session = Depends(db)):
     limit(request, 'broker-check', user.id)
     account = lookup(s, user.id, account_id, lock=True)
+    if account.broker == 'kotakneo':
+        raise HTTPException(409, 'Reconnect with a fresh Kotak Neo authenticator code to verify again')
     if status(account) in {'DISABLED', 'DISCONNECTED', 'SESSION_EXPIRED'}:
         raise HTTPException(409, 'Reconnect an available broker before checking its session')
     try:

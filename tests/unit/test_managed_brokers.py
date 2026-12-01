@@ -702,3 +702,87 @@ def test_dhan_consent_rejects_changed_setup_and_other_broker_identity(workspace,
     assert alice.get(BASE + '/accounts').json()['items'] == []
     assert alice.delete(BASE + '/dhan/setup/' + draft['id']).json() == {'status': 'REMOVED'}
     assert alice.get(BASE + '/dhan/setups').json()['items'] == []
+
+def test_extended_broker_profiles_match_provider_identity(monkeypatch):
+    from app.brokers.individual.verifiers import AliceBlueVerifier, GrowwVerifier, KotakNeoVerifier, ShoonyaVerifier
+    import jwt
+
+    alice_token = jwt.encode({'exp': now() + timedelta(hours=2)}, 'fixture-key-that-is-at-least-32-characters', algorithm='HS256')
+    requests = []
+
+    def provider(request):
+        requests.append((request.method, request.url.host, request.url.path))
+        if request.url.host == 'api.groww.in':
+            assert request.headers['X-API-VERSION'] == '1.0'
+            return httpx.Response(200, json={'status': 'SUCCESS', 'payload': {'ucc': '123456', 'active_segments': ['CASH']}})
+        if request.url.host == 'a3.aliceblueonline.com':
+            assert request.headers['Authorization'] == 'Bearer ' + alice_token
+            return httpx.Response(200, json={'status': 'Ok', 'result': [{'clientId': 'A12345', 'accountStatus': 'Activated', 'exchanges': ['NSE']}]})
+        if request.url.host == 'api.shoonya.com':
+            assert request.read() == b'jData={}'
+            return httpx.Response(200, json={'stat': 'Ok', 'actid': 'AB1234', 'exarr': ['NFO']})
+        assert request.headers['neo-fin-key'] == 'neotradeapi'
+        assert request.headers['Authorization'] == 'fixture-app-token'
+        return httpx.Response(200, json={'data': {'status': 'success', 'kType': 'View',
+            'token': 'fixture-view-token', 'sid': 'fixture-view-id', 'ucc': 'AB**'}})
+
+    transport = httpx.MockTransport(provider)
+    for name, adapter, identity, token in (
+        ('groww', GrowwVerifier, '123456', 'fixture-access-token'),
+        ('aliceblue', AliceBlueVerifier, 'A12345', alice_token),
+        ('shoonya', ShoonyaVerifier, 'AB1234', 'fixture-access-token'),
+    ):
+        monkeypatch.setitem(broker.VERIFIERS, name, lambda adapter=adapter: adapter(transport=transport))
+        assert broker.verify(name, {'client_id': identity, 'access_token': token}).account_identifier == identity
+        with pytest.raises(broker.HTTPException) as wrong_identity:
+            broker.verify(name, {'client_id': 'WRONG', 'access_token': token})
+        assert wrong_identity.value.status_code == 422
+
+    kotak = KotakNeoVerifier(transport=transport)
+    details = {'client_id': 'AB12', 'mobile_number': '+919000000000',
+               'totp_code': '123456', 'access_token': 'fixture-app-token'}
+    result = kotak.validate(details)
+    assert result.account_identifier == 'AB12'
+    assert result.credentials == {'view_token': 'fixture-view-token', 'view_session_id': 'fixture-view-id'}
+    with pytest.raises(broker.ValidationError, match='different account'):
+        kotak.validate(dict(details, client_id='CD12'))
+    assert requests[::2] == [
+        ('GET', 'api.groww.in', '/v1/user/detail'),
+        ('GET', 'a3.aliceblueonline.com', '/open-api/od/v1/profile'),
+        ('POST', 'api.shoonya.com', '/NorenWClientAPI/UserDetails'),
+        ('POST', 'mis.kotaksecurities.com', '/login/1.0/tradeApiLogin'),
+    ]
+
+
+def test_directory_can_allowlist_all_ten_brokers(workspace, monkeypatch):
+    _, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', ','.join(broker.DIRECTORY))
+    items = browser('alice').get(BASE).json()['items']
+    assert len(items) == 10
+    assert all(item['available'] and item['setup']['fields'] for item in items)
+
+
+def test_dhan_callback_update_requires_resaving_credentials(workspace, monkeypatch):
+    _, browser = workspace
+    monkeypatch.setattr(settings, 'dhan_oauth_enabled', True)
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan')
+    alice = browser('alice')
+    data = {'client_id': '12345678', 'app_id': 'fixture-key', 'app_secret': 'fixture-secret'}
+    setup = alice.put(BASE + '/dhan/setup', json=data).json()
+    consent = {'consent_accepted': True, 'consent_version': broker.CONSENT_VERSION}
+    authorize_url = BASE + '/dhan/setup/' + setup['id'] + '/authorize'
+
+    alias = 'https://app.example.test/api/broker/callback/'
+    monkeypatch.setattr(settings, 'dhan_oauth_callback_url', alias)
+    assert dhan_consent.callback_url() == alias
+    assert alice.post(authorize_url, json=consent).status_code == 409
+    assert alice.put(BASE + '/dhan/setup', json=data).status_code == 409
+    assert alice.put(BASE + '/dhan/setup', json=dict(data, app_id='new-gnk-key')).status_code == 200
+    monkeypatch.setattr(dhan_consent, 'dhan_request', lambda *args: {'status': 'success', 'consentAppId': 'fake'})
+    started = alice.post(authorize_url, json=consent)
+    assert started.status_code == 200
+    cookie = started.headers['set-cookie']
+    assert 'Path=' + dhan_consent.CALLBACK in cookie
+    assert 'Domain=' not in cookie
+    monkeypatch.setattr(settings, 'dhan_oauth_callback_url', 'https://unrelated.example/api/broker/callback/')
+    assert dhan_consent.callback_url() is None

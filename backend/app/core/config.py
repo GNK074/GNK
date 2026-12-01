@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     dhan_tick_size_multiplier: Decimal = Field(default=0,ge=0,le=1)
     dhan_stream_enabled: bool = False
     dhan_oauth_enabled: bool = False
+    dhan_oauth_callback_url: str = ''
     live_execution_reference: str = ''
     upstox_algo_name: str = ''
     live_price_deviation_percent: int = Field(default=2,ge=1,le=5)

@@ -153,7 +153,7 @@ function DhanSetup({ broker, directory, original, back, close }: {
       <section className="broker-setup-section">
         <h3>Dhan app configuration</h3>
         {ipStatus && <p><strong>GNK execution IP</strong> · {ipStatus === "not_configured" ? "No IP configured" : "Configured in GNK · broker registration unverified"}</p>}
-        <p>Register this callback when creating your API app in Dhan Web.</p>
+        <p>Create a GNK Algo API app in Dhan Web and enter this exact callback before saving its credentials here.</p>
         <label>Callback URL<input readOnly value={callbackUrl} /></label>
         <div className="broker-actions">
           <button type="button" disabled={busy} onClick={() => copy(callbackUrl)}>Copy callback URL</button>
@@ -303,7 +303,10 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
       <p>{selected?.oauth ? `Continue to ${selected.name} to authorize the connection.` : manualUpstox ? "Enter a current API access token from Upstox Developer Apps. GNK can get your user ID from the verified profile." : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
       {!selected?.oauth && <a href={setup.portal} target="_blank" rel="noreferrer">Open {selected?.name} portal</a>}
       {setup.fields.filter(field => !selected?.oauth || field.name === "client_id").map(field => <label key={field.name}>{field.label}{manualUpstox && field.name === "client_id" && " (optional UCC)"}
-        <input name={field.name} required={!manualUpstox || field.name !== "client_id"} autoComplete="off" type={field.secret ? "password" : "text"} maxLength={field.name === "client_id" ? 100 : 4096} />
+        <input name={field.name} required={!manualUpstox || field.name !== "client_id"} autoComplete={field.name === "totp_code" ? "one-time-code" : "off"} type={field.secret ? "password" : "text"}
+          inputMode={field.name === "totp_code" ? "numeric" : undefined}
+          pattern={field.name === "totp_code" ? "[0-9]{6}" : undefined}
+          maxLength={field.name === "totp_code" ? 6 : field.name === "mobile_number" ? 16 : field.name === "client_id" ? 100 : 4096} />
       </label>)}
       <div className="broker-actions"><button type="button" onClick={() => setStep(3)}>Back</button>
         <button className="button" type="submit" disabled={busy}>{selected?.oauth ? `Continue to ${selected.name}` : "Verify connection"}</button></div>
@@ -515,11 +518,11 @@ export function BrokerManagement() {
             <dt>Order types</dt><dd>{account.profile.order_types?.join(", ") || "Unavailable"}</dd>
           </dl>
           <div className="broker-actions">
-            <button type="button" disabled={!!busy || !["CONNECTED", "SESSION_EXPIRING", "CONNECTION_FAILED"].includes(account.status)}
+            {account.broker !== "kotakneo" && <button type="button" disabled={!!busy || !["CONNECTED", "SESSION_EXPIRING", "CONNECTION_FAILED"].includes(account.status)}
               onClick={() => void run(account.id, async () => {
                 try { await api("/brokers/accounts/" + account.id + "/validate", "POST"); }
                 finally { await refresh(); }
-              })}>Test connection</button>
+              })}>Test connection</button>}
             <button type="button" disabled={!directory.items.some(broker => broker.id === account.broker && broker.available)} onClick={() => setWizard(account)}>Reconnect / update credentials</button>
             <button type="button" onClick={() => { setDialogError(""); setAction({ kind: "preferences", account }); }}>Account settings</button>
             <button type="button" disabled={!!busy} onClick={() => void run("history", async () => {

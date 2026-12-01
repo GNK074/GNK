@@ -30,6 +30,7 @@ from app.security.encryption import decrypt, encrypt, open_credentials, seal_cre
 
 HOST = 'auth.dhan.co'
 CALLBACK = '/api/v1/brokers/dhan/consent/callback'
+PUBLIC_CALLBACK_PATH = '/api/broker/callback/'
 COOKIE = '__Secure-gnk-dhan-consent'
 TICKET_PREFIX = 'broker:dhan:consent:'
 
@@ -39,7 +40,13 @@ def callback_url():
     if (settings.dhan_oauth_enabled and approved('dhan') and origin.scheme == 'https'
             and origin.hostname and not origin.username and not origin.query and not origin.fragment
             and origin.path in ('', '/')):
-        return settings.frontend_url.rstrip('/') + CALLBACK
+        default = settings.frontend_url.rstrip('/') + CALLBACK
+        if not settings.dhan_oauth_callback_url:
+            return default
+        # The alias forwards to the app origin, which owns the consent cookie.
+        alias = f'https://app.{origin.hostname}{PUBLIC_CALLBACK_PATH}'
+        if settings.dhan_oauth_callback_url == alias:
+            return alias
     return None
 
 
@@ -120,11 +127,19 @@ def save_setup(data: AppDetails, request: Request, response: Response, user=Depe
              else find_setup(s, user.id, identity=identity, lock=True))
     if setup and setup.client_identity != identity:
         raise HTTPException(422, 'Use the original Dhan client ID to change this app')
+    if setup and settings.dhan_oauth_callback_url:
+        try:
+            previous = open_credentials(user.id, setup.id, setup.ciphertext)
+        except (InvalidToken, KeyError, TypeError, ValueError):
+            previous = {}
+        if (previous.get('registered_callback') != callback_url()
+                and previous.get('app_id') == keys['app_id']):
+            raise HTTPException(409, 'Generate a new GNK Algo API key in Dhan Web with the callback shown here.')
     if setup is None:
         setup = ManagedDhanApp(id=ident(), user_id=user.id, client_identity=identity,
                               masked_client_id='••••' + (data.client_id[-4:] if len(data.client_id) > 4 else ''))
         s.add(setup)
-    setup.ciphertext = seal_credentials(user.id, setup.id, dict(keys, client_id=data.client_id))
+    setup.ciphertext = seal_credentials(user.id, setup.id, dict(keys, client_id=data.client_id, registered_callback=callback_url()))
     setup.nickname = data.nickname.strip()
     setup.attempt_id = None
     try:
@@ -174,6 +189,10 @@ def authorize(setup_id: str, data: Consent, request: Request, response: Response
     setup = owned_setup(s, user.id, setup_id, lock=True)
     try:
         credentials = open_credentials(user.id, setup.id, setup.ciphertext)
+        registered_callback = credentials.pop('registered_callback', None)
+        if ((registered_callback or settings.dhan_oauth_callback_url)
+                and registered_callback != callback_url()):
+            raise HTTPException(409, 'Register the current callback in Dhan Web, then save the GNK app credentials again.')
         result = dhan_request('POST', '/app/generate-consent', {'client_id': credentials['client_id']}, credentials)
         consent_id = result.get('consentAppId')
         if result.get('status') != 'success' or not isinstance(consent_id, str) or not 1 <= len(consent_id) <= 200:
@@ -222,6 +241,7 @@ def complete_consent(s, nonce, token_id):
         raise ValueError('Dhan setup changed while signing in')
 
     credentials = open_credentials(user.id, setup.id, setup.ciphertext)
+    credentials.pop('registered_callback', None)
     result = dhan_request('GET', '/app/consumeApp-consent', {'tokenId': token_id}, credentials)
     token = result.get('accessToken')
     client_id = credentials['client_id']
