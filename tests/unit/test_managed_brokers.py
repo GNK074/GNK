@@ -14,7 +14,9 @@ from app.brokers.dhan import account_snapshot
 from app.brokers.individual.verifiers import UpstoxVerifier
 from app.core.config import now, settings
 from app.database.session import db
+from app.execution.gnk_live import router as live_trading
 from app.models.identity import Audit, LoginSession, User
+from app.models.trading import PlatformControl, RiskConfiguration
 from app.notifications.inbox import router as inbox
 from app.security.authentication import cookies
 
@@ -22,7 +24,7 @@ from app.security.authentication import cookies
 @pytest.fixture
 def workspace(monkeypatch):
     engine = create_engine('sqlite://', connect_args={'check_same_thread': False}, poolclass=StaticPool)
-    for model in (User, LoginSession, Audit, broker.Account, broker.Event):
+    for model in (User, LoginSession, Audit, broker.Account, broker.Event, RiskConfiguration, PlatformControl):
         model.__table__.create(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
     with factory.begin() as s:
@@ -38,6 +40,7 @@ def workspace(monkeypatch):
     app = FastAPI()
     app.include_router(broker.router)
     app.include_router(account_snapshot.router)
+    app.include_router(live_trading)
     app.include_router(postbacks.router)
     app.include_router(inbox)
     app.dependency_overrides[db] = session
@@ -273,6 +276,92 @@ def test_dhan_snapshot_is_owner_scoped_and_read_only(workspace, monkeypatch):
     requests.clear()
     assert alice.get(path).status_code == 409
     assert not requests
+
+
+def test_dhan_sync_reuses_managed_connection_and_reports_account_risk(workspace, monkeypatch):
+    from app.brokers.dhan.client import DhanClient
+    from app.security.encryption import seal_credentials
+
+    factory, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan')
+    monkeypatch.setattr(account_snapshot, 'limit', lambda *args: None)
+    monkeypatch.setattr(account_snapshot, 'sleep', lambda *args: None)
+    with factory.begin() as s:
+        for account_id, owner, default_slot in [('first', 'alice', None), ('primary', 'alice', 1),
+                                                ('other-user', 'bob', 1)]:
+            s.add(broker.Account(
+                id=account_id, user_id=owner, broker='dhan', status='CONNECTED',
+                default_slot=default_slot, masked_client_id='masked',
+                ciphertext=seal_credentials(owner, account_id, {
+                    'client_id': account_id, 'access_token': 'token-' + account_id,
+                }),
+            ))
+        s.add(RiskConfiguration(user_id='alice', max_quantity=17, kill_switch=True))
+
+    tokens = []
+    external_order = {'orderId': 'external-1', 'orderStatus': 'TRADED'}
+    position = {'netQty': -2, 'realizedProfit': '-2.75', 'unrealizedProfit': '5.25'}
+    unavailable = {}
+
+    def respond(request):
+        assert request.method == 'GET'
+        tokens.append(request.headers['access-token'])
+        path = request.url.path
+        if path in unavailable:
+            return httpx.Response(unavailable[path])
+        data = {'/v2/orders': [external_order], '/v2/positions': [position],
+                '/v2/fundlimit': {'availabelBalance': 420}}
+        return httpx.Response(200, json=data.get(path, []))
+
+    monkeypatch.setattr(account_snapshot, 'DhanClient', lambda client_id, token: DhanClient(
+        client_id, token, transport=httpx.MockTransport(respond)))
+    path = BASE + '/dhan/account-sync'
+    assert browser('bob').get(path, params={'account_id': 'primary'}).status_code == 404
+    assert not tokens
+    alice = browser('alice')
+    response = alice.get(path)
+    assert response.status_code == 200, response.text
+    assert 'token-' not in response.text
+    result = response.json()
+    assert result['account_id'] == 'primary'
+    assert {row['id'] for row in result['accounts']} == {'first', 'primary'}
+    assert tokens == ['token-primary'] * 5
+    snapshot = result['snapshot']
+    assert snapshot['sections']['orders']['data'] == [external_order]
+    assert snapshot['sections']['positions']['data'] == [position]
+    assert snapshot['risk']['realized_pnl'] == '-2.75'
+    assert snapshot['risk']['unrealized_pnl'] == '5.25'
+    assert snapshot['risk']['limits']['max_quantity'] == '17'
+    assert snapshot['risk']['user_stop'] and snapshot['risk']['platform_stop']
+
+    assert alice.get('/api/v1/gnk/live/status').json()['enabled'] is False
+
+    unavailable['/v2/positions'] = 403
+    tokens.clear()
+    external_order['orderId'] = 'external-2'
+    response = alice.get(path, params={'account_id': 'first'})
+    assert response.status_code == 200, response.text
+    assert tokens == ['token-first'] * 5
+    snapshot = response.json()['snapshot']
+    assert snapshot['sections']['orders']['data'] == [external_order]
+    assert 'error' in snapshot['sections']['positions']
+    assert snapshot['risk']['realized_pnl'] is None
+
+    unavailable['/v2/orders'] = 401
+    response = alice.get(path)
+    assert response.status_code == 409
+    assert 'snapshot' not in response.json()
+
+    def disconnect_during_read(*args):
+        with factory.begin() as s:
+            s.get(broker.Account, 'primary').status = 'DISCONNECTED'
+        return {}
+
+    monkeypatch.setattr(account_snapshot, 'snapshot', disconnect_during_read)
+    assert alice.get(path).status_code == 409
+    with factory.begin() as s:
+        s.get(broker.Account, 'first').expires_at = now() - timedelta(seconds=1)
+    assert alice.get(path).json() == {'accounts': [], 'account_id': None, 'snapshot': None}
 
 
 def test_bulk_disconnect_clears_only_the_signed_in_users_connections(workspace, monkeypatch):

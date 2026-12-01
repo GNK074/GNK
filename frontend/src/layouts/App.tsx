@@ -72,7 +72,10 @@ export function App() {
     return () => { active = false; };
   }, [user?.id]);
   const workspacePath = loc.pathname.replace(/\/$/, "");
-  const liveTrading = workspacePath === "/user/trading/live";
+  const liveTradingRoot = "/user/trading/live";
+  const liveModule = tradingModules.find(module =>
+    workspacePath === module.path.replace("/user/trading", liveTradingRoot));
+  const liveTrading = workspacePath === liveTradingRoot || !!liveModule;
   const livePortfolio = workspacePath === "/user/portfolio/live";
   const portfolio = livePortfolio || workspacePath === "/user/portfolio";
   const tradingRoot = workspacePath === "/user/trading";
@@ -84,6 +87,7 @@ export function App() {
   const liveWorkspace = liveTrading || livePortfolio || executionMode === "live";
   const tradingWorkspace = liveTrading || !!tradingModule;
   const paperWorkspaceReady = executionMode === "paper";
+  const brokerView = portfolio ? "holdings" : (liveModule ?? tradingModule)?.tone ?? "orders";
 
   useEffect(() => {
     if (!user) return;
@@ -260,7 +264,7 @@ export function App() {
                   </Link>;
                 })}
                 <Link to="/user/trading/live" className={liveWorkspace && tradingWorkspace ? "selected" : undefined}
-                  aria-current={liveWorkspace && tradingWorkspace ? "page" : undefined}>
+                  aria-current={workspacePath === liveTradingRoot ? "page" : undefined}>
                   <Radio size={17} aria-hidden="true" /> Live Trading
                 </Link>
               </div>
@@ -389,9 +393,9 @@ export function App() {
                     <div><h1>Live Portfolio</h1><p>Holdings and funds from your connected broker.</p></div>
                     {brokerManagementAvailable && <Link to="/user/brokers">Broker Management</Link>}
                   </div>}
-                  {brokerManagementAvailable && (portfolio || tradingWorkspace) &&
-                    <DhanAccountData initialView={portfolio ? "holdings" : "orders"} />}
                   {tradingWorkspace && liveWorkspace && <LiveTradingStatus brokerManagementAvailable={brokerManagementAvailable} />}
+                  {brokerManagementAvailable && (portfolio || tradingWorkspace) &&
+                    <DhanAccountData initialView={brokerView} />}
                   {(tradingWorkspace || portfolio) && !liveWorkspace && (
                     paperWorkspaceReady
                       ? portfolio ? <NativePortfolio /> : tradingModule && <LiveTrading module={tradingModule} />

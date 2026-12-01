@@ -26,8 +26,13 @@ export function LiveTradingStatus({ brokerManagementAvailable }: { brokerManagem
 
   return <section className="broker-management" aria-label="Live Trading">
     <header className="broker-heading">
-      <div><h1>Live Trading</h1><p>View real-money trading availability and your live order history.</p></div>
-      {brokerManagementAvailable && <Link to="/user/brokers">Broker Management</Link>}
+      <div><h1>Live Trading</h1><p>View real-money trading availability and orders recorded by GNK.</p></div>
+      {brokerManagementAvailable && <nav aria-label="Live broker views" className="broker-actions">
+        <Link to="/user/trading/live/orders">Orders</Link>
+        <Link to="/user/trading/live/positions">Positions</Link>
+        <Link to="/user/trading/live/risk-controls">Risk Controls</Link>
+        <Link to="/user/brokers">Broker Management</Link>
+      </nav>}
     </header>
     {error && <p role="alert">{error}</p>}
     {status && <article className="broker-empty">
@@ -35,9 +40,9 @@ export function LiveTradingStatus({ brokerManagementAvailable }: { brokerManagem
       {status.blocker && <p>{status.blocker}</p>}
     </article>}
     {!status && !error && <p role="status">Loading live execution status…</p>}
-    <section aria-label="Live order history">
-      <h2>Live order history</h2>
-      {orders?.length === 0 && <p>No live orders recorded.</p>}
+    <section aria-label="GNK execution history">
+      <h2>GNK execution history</h2>
+      {orders?.length === 0 && <p>No live orders recorded by GNK.</p>}
       {!!orders?.length && <div className="broker-cards">
         {orders.map(order => <article key={order.id}>
           <h3>{order.symbol}</h3>
