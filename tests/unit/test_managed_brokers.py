@@ -786,3 +786,34 @@ def test_dhan_callback_update_requires_resaving_credentials(workspace, monkeypat
     assert 'Domain=' not in cookie
     monkeypatch.setattr(settings, 'dhan_oauth_callback_url', 'https://unrelated.example/api/broker/callback/')
     assert dhan_consent.callback_url() is None
+
+def test_dhan_access_token_connects_and_reconnects_with_app_consent_enabled(workspace, monkeypatch):
+    _, browser = workspace
+    monkeypatch.setattr(settings, 'dhan_oauth_enabled', True)
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan')
+    requests = []
+
+    def profile(request):
+        assert request.url.host == 'api.dhan.co'
+        assert request.method == 'GET' and request.url.path == '/v2/profile'
+        requests.append(request.headers['access-token'])
+        return httpx.Response(200, json={
+            'dhanClientId': '12345678', 'tokenValidity': (now() + timedelta(hours=2)).isoformat(),
+        })
+
+    transport = httpx.MockTransport(profile)
+    monkeypatch.setitem(broker.VERIFIERS, 'dhan', lambda: DhanVerifier(transport=transport))
+    alice = browser('alice')
+    payload = dict(DETAILS, broker='dhan', client_id='12345678', credentials={'access_token': 'initial-test-token'})
+    connected = alice.post(BASE + '/accounts', json=payload)
+    assert connected.status_code == 201
+    account = connected.json()
+    assert account['status'] == 'CONNECTED'
+    assert 'initial-test-token' not in connected.text
+    assert alice.get(BASE + '/dhan/setups').json()['items'] == []
+
+    renewed = alice.post(BASE + '/accounts/' + account['id'] + '/reconnect',
+                         json=dict(payload, credentials={'access_token': 'renewed-test-token'}))
+    assert renewed.status_code == 200
+    assert renewed.json()['id'] == account['id']
+    assert requests == ['initial-test-token', 'renewed-test-token']

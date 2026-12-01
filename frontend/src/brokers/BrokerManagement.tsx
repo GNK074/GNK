@@ -38,8 +38,8 @@ function proof(form: FormData) {
 
 type DhanApp = { id: string; client_id: string; nickname: string; account_id: string | null; status: string; expires_at: string | null };
 
-function DhanSetup({ broker, directory, original, back, close }: {
-  broker: Broker; directory: Directory; original?: Account; back: () => void; close: () => void;
+function DhanSetup({ broker, directory, original, back, useAccessToken, close }: {
+  broker: Broker; directory: Directory; original?: Account; back: () => void; useAccessToken: () => void; close: () => void;
 }) {
   const [apps, setApps] = useState<DhanApp[]>([]);
   const [selection, setSelection] = useState("");
@@ -152,6 +152,7 @@ function DhanSetup({ broker, directory, original, back, close }: {
       {loading && <p role="status">Loading Dhan setup…</p>}
       <section className="broker-setup-section">
         <h3>Dhan app configuration</h3>
+        <div className="broker-actions"><button type="button" disabled={busy} onClick={useAccessToken}>Use a Dhan access token</button></div>
         {ipStatus && <p><strong>GNK execution IP</strong> · {ipStatus === "not_configured" ? "No IP configured" : "Configured in GNK · broker registration unverified"}</p>}
         <p>Create a GNK Algo API app in Dhan Web and enter this exact callback before saving its credentials here.</p>
         <label>Callback URL<input readOnly value={callbackUrl} /></label>
@@ -219,6 +220,7 @@ function DhanSetup({ broker, directory, original, back, close }: {
 
 function Wizard({ directory, original, close, saved }: { directory: Directory; original?: Account; close: () => void; saved: () => void }) {
   const [step, setStep] = useState(original ? 2 : 1);
+  const [dhanAppConsent, setDhanAppConsent] = useState(false);
   const [selected, setSelected] = useState<Broker | undefined>(directory.items.find(broker => broker.id === original?.broker));
   const [query, setQuery] = useState("");
   const [nickname, setNickname] = useState(original?.nickname || "");
@@ -228,6 +230,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
   const [error, setError] = useState("");
   const names = ["Select broker", "API configuration", "Consent", "Broker authentication", "Connection verification"];
   const setup = selected?.setup;
+  const manualDhan = selected?.id === "dhan";
   const manualUpstox = selected?.id === "upstox" && !selected.oauth;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -262,9 +265,10 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
     }
   }
 
-  if (selected?.app_consent_callback_url) {
+  if (selected?.app_consent_callback_url && dhanAppConsent) {
     return <DhanSetup broker={selected} directory={directory} original={original} close={close}
-      back={() => { setSelected(undefined); setStep(1); }} />;
+      back={() => { setDhanAppConsent(false); setSelected(undefined); setStep(1); }}
+      useAccessToken={() => setDhanAppConsent(false)} />;
   }
 
   return <Dialog title={original ? "Reconnect broker" : "Add Broker"} close={() => { if (!busy) close(); }}>
@@ -276,7 +280,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
         {directory.items.filter(broker => broker.name.toLowerCase().includes(query.trim().toLowerCase())).map(broker =>
           <article key={broker.id}>
             <Landmark aria-hidden="true" size={18} /><h3>{broker.name}</h3>
-            <p>{broker.available ? (broker.oauth || broker.app_consent_callback_url ? "Hosted authorization" : "API token · Profile verification") : "Coming Soon"}</p>
+            <p>{broker.available ? (broker.app_consent_callback_url ? "Access token · Optional app consent" : broker.oauth ? "Hosted authorization" : "API token · Profile verification") : "Coming Soon"}</p>
             <a href={broker.docs} target="_blank" rel="noreferrer">API documentation</a>
             <button type="button" disabled={!broker.available} onClick={() => { setSelected(broker); setStep(2); }}>Connect</button>
           </article>)}
@@ -284,11 +288,17 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
       {!directory.items.some(broker => broker.name.toLowerCase().includes(query.trim().toLowerCase())) && <p>No brokers match your search.</p>}
     </>}
     {step === 2 && setup && <form onSubmit={event => { event.preventDefault(); setStep(3); }}>
-      <h3>{selected?.name}</h3>
+      <h3>{manualDhan ? "Connect DhanHQ with an access token" : selected?.name}</h3>
       <ol>{(selected?.oauth ? [`Find your ${selected.name} user ID.`, `Continue to ${selected.name} and sign in to authorize the connection.`] : setup.steps).map(text => <li key={text}>{text}</li>)}</ol>
+      {manualDhan && <p><a href={setup.portal} target="_blank" rel="noreferrer">Open Dhan Web</a></p>}
       <label>Account nickname <span>(optional)</span><input value={nickname} maxLength={80} onChange={event => setNickname(event.target.value)} /></label>
       <div className="broker-actions">
         {!original && <button type="button" onClick={() => { setConsent(false); setStep(1); }}>Back</button>}
+        {selected?.app_consent_callback_url && <button type="button" onClick={() => {
+          setConsent(false);
+          setError("");
+          setDhanAppConsent(true);
+        }}>Use Dhan app consent</button>}
         <button className="button" type="submit">Continue</button>
       </div>
     </form>}
@@ -300,7 +310,7 @@ function Wizard({ directory, original, close, saved }: { directory: Directory; o
         <button className="button" type="button" disabled={!consent} onClick={() => setStep(4)}>Continue</button></div>
     </>}
     {step === 4 && setup && <form onSubmit={submit}>
-      <p>{selected?.oauth ? `Continue to ${selected.name} to authorize the connection.` : manualUpstox ? "Enter a current API access token from Upstox Developer Apps. GNK can get your user ID from the verified profile." : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
+      <p>{selected?.oauth ? `Continue to ${selected.name} to authorize the connection.` : manualDhan ? "Enter the access token generated in Dhan Web and your Dhan client ID." : manualUpstox ? "Enter a current API access token from Upstox Developer Apps. GNK can get your user ID from the verified profile." : "Sign in on your broker’s website to obtain the token, then enter it here."}</p>
       {!selected?.oauth && <a href={setup.portal} target="_blank" rel="noreferrer">Open {selected?.name} portal</a>}
       {setup.fields.filter(field => !selected?.oauth || field.name === "client_id").map(field => <label key={field.name}>{field.label}{manualUpstox && field.name === "client_id" && " (optional UCC)"}
         <input name={field.name} required={!manualUpstox || field.name !== "client_id"} autoComplete={field.name === "totp_code" ? "one-time-code" : "off"} type={field.secret ? "password" : "text"}
@@ -492,7 +502,9 @@ export function BrokerManagement() {
     {notice && <p role="status">{notice}</p>}
     {authorization === "connected" && accounts.some(account => account.id === callback.get("account") && account.broker === authorizationBroker && connected(account)) && <p role="status">{authorizationName} authorization completed. Your account was verified.</p>}
     {authorization === "cancelled" && <p role="status">{authorizationName} authorization was cancelled.</p>}
-    {authorization === "failed" && <p role="alert">{authorizationName} authorization could not be completed. Start a new connection and sign in again.</p>}
+    {authorization === "failed" && <p role="alert">{authorizationName} authorization could not be completed. {authorizationBroker === "dhan"
+      ? "Open your Dhan connection or Add Broker and connect with an access token from Dhan Web."
+      : "Start a new connection and sign in again."}</p>}
     {!loaded && <p role="status">Loading broker connections…</p>}
     {directory && <>
       <dl className="broker-summary">
