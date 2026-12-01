@@ -499,3 +499,77 @@ def test_additional_postback_requires_matching_broker_and_account(workspace, mon
     assert alice.post(path, json=dict(body, user_id='WRONG')).status_code == 404
     assert alice.post(path, json=body).status_code == 204
     assert alice.get(BASE + '/accounts/test-account/postback-status').json()['last_received_at']
+
+def test_shared_sync_selects_only_the_signed_in_users_broker(workspace, monkeypatch):
+    from app.brokers import account_readers
+    from app.security.encryption import seal_credentials
+
+    factory, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', 'dhan,zerodha,upstox')
+    monkeypatch.setattr(account_snapshot, 'limit', lambda *args: None)
+    with factory.begin() as s:
+        for user, provider in [('alice', 'zerodha'), ('alice', 'upstox'), ('bob', 'dhan')]:
+            s.add(broker.Account(
+                id=provider, user_id=user, broker=provider, masked_client_id='masked', status='CONNECTED',
+                default_slot=1 if provider == 'zerodha' else None,
+                ciphertext=seal_credentials(user, provider, {'access_token': provider, 'api_key': 'kite'}),
+            ))
+
+    def read(provider, credentials):
+        assert credentials['access_token'] == provider
+        sections = {key: {'data': []} for key in account_readers.SECTIONS}
+        sections['orders']['data'] = [{'orderId': provider + '-external'}]
+        return sections
+
+    monkeypatch.setattr(account_readers, 'snapshot', read)
+    alice = browser('alice')
+    path = BASE + '/account-sync'
+    assert alice.get(path, params={'account_id': 'dhan'}).status_code == 404
+    response = alice.get(path)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['account_id'] == 'zerodha'
+    assert {account['broker'] for account in result['accounts']} == {'zerodha', 'upstox'}
+    response = alice.get(path, params={'account_id': 'upstox'})
+    assert response.json()['snapshot']['sections']['orders']['data'] == [{'orderId': 'upstox-external'}]
+    assert alice.get(BASE + '/dhan/account-sync', params={'account_id': 'zerodha'}).status_code == 409
+
+def test_five_paisa_connects_and_reuses_exchanged_session_for_reads(workspace, monkeypatch):
+    from app.brokers import account_readers
+    from app.brokers.individual.verifiers import FivePaisaVerifier
+
+    _, browser = workspace
+    monkeypatch.setattr(settings, 'broker_management_approved', '5paisa')
+    monkeypatch.setattr(account_snapshot, 'limit', lambda *args: None)
+
+    def exchange(request):
+        assert request.method == 'POST'
+        assert request.url.path.endswith('/GetAccessToken')
+        return httpx.Response(200, json={'head': {'Status': 0}, 'body': {
+            'Status': 0, 'ClientCode': '50000123', 'AccessToken': 'test-session',
+        }})
+
+    monkeypatch.setitem(broker.VERIFIERS, '5paisa', lambda: FivePaisaVerifier(
+        transport=httpx.MockTransport(exchange)))
+
+    def read(provider, credentials, sections=account_readers.SECTIONS):
+        assert provider == '5paisa'
+        assert credentials == {'app_key': 'app-key', 'access_token': 'test-session', 'client_id': '50000123'}
+        return {section: {'data': {'availableBalance': 100} if section == 'funds' else []}
+                for section in sections}
+
+    monkeypatch.setattr(account_readers, 'snapshot', read)
+    alice = browser('alice')
+    response = alice.post(BASE + '/accounts', json={
+        **DETAILS, 'broker': '5paisa', 'client_id': '50000123',
+        'credentials': {'app_key': 'app-key', 'user_id': 'api-user',
+                        'encryption_key': 'private-key', 'request_token': 'single-use'},
+    })
+    assert response.status_code == 201, response.text
+    account_id = response.json()['id']
+    assert alice.post(f'{BASE}/accounts/{account_id}/validate').status_code == 200
+    response = alice.get(BASE + '/account-sync')
+    assert response.status_code == 200, response.text
+    assert response.json()['account_id'] == account_id
+    assert response.json()['snapshot']['sections']['funds']['data'] == {'availableBalance': 100}
+    assert 'test-session' not in response.text

@@ -38,7 +38,7 @@ const views = {
 type View = keyof typeof views;
 const ist = new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "medium", timeZone: "Asia/Kolkata" });
 
-export function DhanAccountData({ initialView }: { initialView: View }) {
+export function BrokerAccountData({ initialView }: { initialView: View }) {
   const [selection, setSelection] = useState("");
   const [view, setView] = useState<View>(initialView);
   const [result, setResult] = useState<Sync>();
@@ -52,7 +52,7 @@ export function DhanAccountData({ initialView }: { initialView: View }) {
     async function sync() {
       setBusy(true);
       setMessage("");
-      const path = "/brokers/dhan/account-sync";
+      const path = "/brokers/account-sync";
       try {
         const response: Sync = await api(selection ? path + "?account_id=" + encodeURIComponent(selection) : path);
         if (active) setResult(response);
@@ -79,28 +79,29 @@ export function DhanAccountData({ initialView }: { initialView: View }) {
 
   const accounts = result?.accounts;
   const snapshot = result?.snapshot;
+  const broker = accounts?.find(account => account.id === result?.account_id)?.broker;
   const section = snapshot?.sections[view];
   const risk = snapshot?.risk;
   const funds = snapshot?.sections.funds.data as Row | undefined;
   const columns = Object.entries(views[view].columns);
-  return <section className="gnk-portfolio-panel" aria-label="DhanHQ account data" aria-busy={busy}>
-    <h2>DhanHQ account data</h2>
+  return <section className="gnk-portfolio-panel" aria-label="Connected broker data" aria-busy={busy}>
+    <h2>Connected broker data</h2>
     <p>Orders, positions, fills, holdings, funds, and risk data refresh automatically.</p>
     {message && <p role="alert">{message}</p>}
     {!accounts && busy && !message && <p role="status">Loading broker accounts…</p>}
-    {accounts?.length === 0 && <p>Connect or renew your DhanHQ account in <Link to="/user/brokers">Broker Management</Link>.</p>}
+    {accounts?.length === 0 && <p>Connect or renew a supported broker account in <Link to="/user/brokers">Broker Management</Link>.</p>}
     {!!accounts?.length && <div className="broker-actions">
-      <label>DhanHQ account <select value={selection || result?.account_id || ""} disabled={busy} onChange={event => {
+      <label>Broker account <select value={selection || result?.account_id || ""} disabled={busy} onChange={event => {
         setResult(previous => previous ? { ...previous, snapshot: null } : undefined);
         setSelection(event.target.value);
       }}>
-        {accounts.map(account => <option key={account.id} value={account.id}>{account.nickname || account.name} · {account.client_id}</option>)}
+        {accounts.map(account => <option key={account.id} value={account.id}>{account.name} · {account.nickname ? account.nickname + " · " : ""}{account.client_id}</option>)}
       </select></label>
     </div>}
-    {(!!accounts?.length || message) && <button type="button" className="button" disabled={busy} onClick={() => setRevision(value => value + 1)}>{busy ? "Syncing…" : "Refresh DhanHQ data"}</button>}
+    {(!!accounts?.length || message) && <button type="button" className="button" disabled={busy} onClick={() => setRevision(value => value + 1)}>{busy ? "Syncing…" : "Refresh broker data"}</button>}
     {snapshot && <>
       <p>Last sync attempt {ist.format(new Date(snapshot.as_of))} IST</p>
-      <nav className="gnk-portfolio-sections" aria-label="Dhan data views">
+      <nav className="gnk-portfolio-sections" aria-label="Broker data views">
         {(Object.keys(views) as View[]).map(key => <button type="button" key={key} aria-pressed={view === key} onClick={() => setView(key)}>
           {views[key].label}{snapshot.sections[key]?.error ? " · Unavailable" : ""}
         </button>)}
@@ -126,6 +127,8 @@ export function DhanAccountData({ initialView }: { initialView: View }) {
           <div><dt>Platform emergency stop</dt><dd>{risk.platform_stop ? "Active" : "Inactive"}</dd></div>
         </dl>
       </>}
+      {(view === "funds" || view === "risk") && broker && broker !== "dhan" &&
+        <p>Funds and margin shown are for the broker’s equity segment.</p>}
       {section?.error && <p role="alert">{section.error}</p>}
       {Array.isArray(section?.data) && (section.data.length ? <div className="gnk-portfolio-scroll"><table>
         <caption>{views[view].label}</caption>
@@ -133,7 +136,7 @@ export function DhanAccountData({ initialView }: { initialView: View }) {
         <tbody>{section.data.map((row, index) => <tr key={index}>
           {columns.map(([key]) => <td key={key}>{row[key] ?? "—"}</td>)}
         </tr>)}</tbody>
-      </table></div> : <p>No {views[view].label.toLowerCase()} returned by DhanHQ.</p>)}
+      </table></div> : <p>No {views[view].label.toLowerCase()} returned by the broker.</p>)}
       {view === "funds" && section?.data && !Array.isArray(section.data) &&
         <dl>{columns.map(([key, label]) => {
           const row = section.data as Row;

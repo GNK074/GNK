@@ -14,6 +14,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.brokers import account_readers
 from app.brokers.individual.catalog import SETUP
 from app.brokers.individual.verifiers import VERIFIERS, ValidationError
 from app.brokers.management_models import ManagedBrokerAccount as Account, ManagedBrokerEvent as Event
@@ -43,7 +44,7 @@ DIRECTORY = {
     'kotakneo': ('Kotak Neo', 'https://www.kotaksecurities.com/trading-tools/api/'),
     'shoonya': ('Shoonya', 'https://shoonya.com/api-documentation'),
 }
-PROFILE_ADAPTERS = {'dhan', 'zerodha', 'upstox'}
+PROFILE_ADAPTERS = {'dhan', 'zerodha', 'upstox', '5paisa'}
 
 
 class Input(BaseModel):
@@ -56,7 +57,11 @@ class Proof(Input):
 
 
 class BrokerCredentials(Input):
-    access_token: SecretStr = Field(min_length=1, max_length=4096)
+    access_token: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    app_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    user_id: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    encryption_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    request_token: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
     api_key: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
 
 
@@ -243,6 +248,19 @@ def validate(account_id: str, request: Request, user=Depends(auth), s: Session =
         credentials = open_credentials(user.id, account.id, account.ciphertext)
     except Exception:
         raise HTTPException(503, 'Stored credentials are unavailable. Reconnect to replace them.') from None
+    if account.broker == '5paisa':
+        result = account_readers.five_paisa_funds(credentials)
+        if result.get('code') == 'SESSION_EXPIRED':
+            account.status = 'SESSION_EXPIRED'
+            event(s, account, 'connection_failed')
+            s.commit()
+            raise HTTPException(409, 'Reconnect your 5paisa account using a fresh request token')
+        if 'data' not in result:
+            raise HTTPException(503, '5paisa session verification is temporarily unavailable')
+        account.verified_at = now()
+        event(s, account, 'verified')
+        s.commit()
+        return public(account)
     try:
         verified = verify(account.broker, credentials)
     except HTTPException:

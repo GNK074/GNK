@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.brokers import account_readers
 from app.brokers.dhan.client import DhanClient, DhanError
 from app.brokers.management import Account, feature, lookup, public, status
 from app.core.config import now
@@ -15,6 +16,7 @@ from app.models.trading import PlatformControl, RiskConfiguration
 from app.security.authentication import auth, limit
 from app.security.encryption import open_credentials
 
+SUPPORTED = {'dhan', *account_readers.PATHS}
 CONNECTED = {'CONNECTED', 'SESSION_EXPIRING'}
 RISK_LIMITS = ('max_quantity', 'max_order_value', 'max_daily_orders', 'max_daily_loss', 'max_positions')
 
@@ -64,23 +66,28 @@ def snapshot(client_id, token):
     return results
 
 
-def read_account(s, user_id, account, request):
-    if account.broker != 'dhan' or status(account) not in CONNECTED:
-        raise HTTPException(409, 'Connect or reconnect your DhanHQ account in Broker Management.')
-    limit(request, 'dhan-account-snapshot', user_id)
+def read_account(s, user_id, account, request, broker_only=None):
+    broker = account.broker
+    if broker not in SUPPORTED or (broker_only and broker != broker_only) or status(account) not in CONNECTED:
+        raise HTTPException(409, 'Connect or reconnect a supported account in Broker Management.')
+    limit(request, 'dhan-account-snapshot' if broker == 'dhan' else 'broker-account-snapshot', user_id)
     try:
         account_id, ciphertext = account.id, account.ciphertext
         credentials = open_credentials(user_id, account_id, ciphertext)
-        client_id, token = credentials['client_id'], credentials['access_token']
+        required = {'dhan': ('client_id',), 'zerodha': ('api_key',), '5paisa': ('app_key', 'client_id')}
+        if not all(isinstance(credentials.get(key), str) and credentials[key]
+                   for key in ('access_token', *required.get(broker, ()))):
+            raise ValueError()
     except Exception:
-        raise HTTPException(409, 'Stored Dhan credentials are unavailable. Reconnect the account.') from None
+        raise HTTPException(409, 'Stored broker credentials are unavailable. Reconnect the account.') from None
     s.rollback()
-    sections = snapshot(client_id, token)
+    sections = (snapshot(credentials['client_id'], credentials['access_token']) if broker == 'dhan'
+                else account_readers.snapshot(broker, credentials))
     # Recheck after the network reads so disconnected or replaced credentials
     # cannot publish results from the previous connection.
     current = lookup(s, user_id, account_id)
     if current.ciphertext != ciphertext or status(current) not in CONNECTED:
-        raise HTTPException(409, 'The Dhan connection changed. Refresh the broker account.')
+        raise HTTPException(409, 'The broker connection changed. Refresh the broker account.')
     return {'as_of': now(), 'sections': sections}
 
 
@@ -118,9 +125,19 @@ def risk_summary(s, user_id, sections):
 @router.get('/dhan/account-sync', dependencies=[Depends(feature)])
 def synced_dhan_account(request: Request, account_id: str | None = None,
                         user=Depends(auth), s: Session = Depends(db)):
-    user_id = user.id
+    return sync_accounts(s, user.id, account_id, request, broker_only='dhan')
+
+
+@router.get('/account-sync', dependencies=[Depends(feature)])
+def synced_broker_account(request: Request, account_id: str | None = None,
+                          user=Depends(auth), s: Session = Depends(db)):
+    return sync_accounts(s, user.id, account_id, request)
+
+
+def sync_accounts(s, user_id, account_id, request, broker_only=None):
+    supported = {broker_only} if broker_only else SUPPORTED
     accounts = s.scalars(select(Account).where(
-        Account.user_id == user_id, Account.broker == 'dhan', Account.removed_at.is_(None),
+        Account.user_id == user_id, Account.broker.in_(supported), Account.removed_at.is_(None),
     ).order_by(Account.created_at, Account.id)).all()
     eligible = {row.id: row for row in accounts if status(row) in CONNECTED}
     choices = [{key: value for key, value in public(row).items() if key != 'profile'}
@@ -133,9 +150,9 @@ def synced_dhan_account(request: Request, account_id: str | None = None,
     if account is None:
         return {'accounts': choices, 'account_id': None, 'snapshot': None}
     selected = account.id
-    result = read_account(s, user_id, account, request)
+    result = read_account(s, user_id, account, request, broker_only)
     if any(section.get('code') == 'SESSION_EXPIRED' for section in result['sections'].values()):
-        raise HTTPException(409, 'Dhan reports that the session expired. Reconnect the account.')
+        raise HTTPException(409, 'The broker reports that the session expired. Reconnect the account.')
     result['risk'] = risk_summary(s, user_id, result['sections'])
     return {'accounts': choices, 'account_id': selected, 'snapshot': result}
 
@@ -143,4 +160,4 @@ def synced_dhan_account(request: Request, account_id: str | None = None,
 @router.get('/accounts/{account_id}/dhan-snapshot', dependencies=[Depends(feature)])
 def dhan_snapshot(account_id: str, request: Request, user=Depends(auth), s: Session = Depends(db)):
     user_id = user.id
-    return read_account(s, user_id, lookup(s, user_id, account_id), request)
+    return read_account(s, user_id, lookup(s, user_id, account_id), request, broker_only='dhan')

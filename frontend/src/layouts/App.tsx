@@ -30,11 +30,10 @@ import type { Theme, User } from "../store/session";
 import { Logo } from "../components/Logo";
 import { Landing } from "../pages/Landing";
 import { Auth } from "../pages/Auth";
-import { DhanAccountData } from "../brokers/DhanAccountData";
+import { BrokerAccountData } from "../brokers/BrokerAccountData";
 import { BrokerManagement } from "../brokers/BrokerManagement";
-import { NativePortfolio } from "../portfolio/NativePortfolio";
 import { LiveTradingStatus } from "../strategies/LiveTradingStatus";
-import { LiveTrading, tradingModules } from "../strategies/LiveTrading";
+import { tradingModules } from "../strategies/LiveTrading";
 import { IndexTicker } from "../market/IndexTicker";
 import { Dashboard } from "../dashboard/Dashboard";
 import { Admin } from "../admin/Admin";
@@ -82,38 +81,9 @@ export function App() {
   const tradingModule = tradingRoot
     ? tradingModules[0]
     : tradingModules.find(module => module.path === workspacePath);
-  const [execution, setExecution] = useState<{ userId: string; mode: "live" | "paper" | "unavailable" }>();
-  const executionMode = execution?.userId === user?.id ? execution?.mode : undefined;
-  const liveWorkspace = liveTrading || livePortfolio || executionMode === "live";
   const tradingWorkspace = liveTrading || !!tradingModule;
-  const paperWorkspaceReady = executionMode === "paper";
-  const brokerView = portfolio ? "holdings" : (liveModule ?? tradingModule)?.tone ?? "orders";
-
-  useEffect(() => {
-    if (!user) return;
-    const userId = user.id;
-    let active = true;
-    async function checkExecution() {
-      try {
-        const status = await api("/gnk/live/status");
-        let live = false;
-        if (status.enabled === true) {
-          const { items } = await api("/brokers/accounts");
-          live = items.some((account: { status: string }) =>
-            ["CONNECTED", "SESSION_EXPIRING"].includes(account.status));
-        }
-        if (active) setExecution({ userId, mode: live ? "live" : "paper" });
-      } catch {
-        if (active) setExecution({ userId, mode: "unavailable" });
-      }
-    }
-    void checkExecution();
-    window.addEventListener("focus", checkExecution);
-    return () => {
-      active = false;
-      window.removeEventListener("focus", checkExecution);
-    };
-  }, [user?.id, workspacePath]);
+  const dashboard = workspacePath === "/user/dashboard";
+  const brokerView = portfolio ? "holdings" : dashboard ? "funds" : (liveModule ?? tradingModule)?.tone ?? "orders";
 
   useEffect(() => {
     if (!user || loc.pathname !== "/user/dashboard") return;
@@ -251,24 +221,24 @@ export function App() {
                 aria-current={loc.pathname === "/user/dashboard" ? "page" : undefined}>
                 <LayoutDashboard size={19} aria-hidden="true" /> Dashboard
               </Link>
-              <Link to={liveWorkspace ? "/user/trading/live" : "/user/trading"} className={tradingWorkspace ? "trading-parent is-active" : "trading-parent"}>
+              <Link to={liveTradingRoot} className={tradingWorkspace ? "trading-parent is-active" : "trading-parent"}>
                 <Activity size={19} aria-hidden="true" /> Trading
               </Link>
               <div className="gnk-trading-subnav" role="group" aria-label="Trading modules">
-                {!liveWorkspace && paperWorkspaceReady && tradingModules.map(module => {
+                {tradingModules.map(module => {
                   const Icon = module.icon;
-                  const active = tradingModule === module;
-                  return <Link to={module.path} key={module.path} data-tone={module.tone}
+                  const active = (liveModule ?? tradingModule) === module;
+                  return <Link to={module.path.replace("/user/trading", liveTradingRoot)} key={module.path} data-tone={module.tone}
                     className={active ? "selected" : undefined} aria-current={active ? "page" : undefined}>
                     <Icon size={17} aria-hidden="true" /> {module.title}
                   </Link>;
                 })}
-                <Link to="/user/trading/live" className={liveWorkspace && tradingWorkspace ? "selected" : undefined}
+                <Link to="/user/trading/live" className={workspacePath === liveTradingRoot ? "selected" : undefined}
                   aria-current={workspacePath === liveTradingRoot ? "page" : undefined}>
                   <Radio size={17} aria-hidden="true" /> Live Trading
                 </Link>
               </div>
-              <Link to={liveWorkspace ? "/user/portfolio/live" : "/user/portfolio"} className={portfolio ? "selected" : undefined}
+              <Link to="/user/portfolio/live" className={portfolio ? "selected" : undefined}
                 aria-current={portfolio ? "page" : undefined}>
                 <BriefcaseBusiness size={19} aria-hidden="true" /> Portfolio
               </Link>
@@ -314,9 +284,8 @@ export function App() {
                   {loc.pathname === "/notification" ? "Notifications"
                     : loc.pathname === "/user/profile" ? "Profile"
                     : brokers ? "Broker Management"
-                    : portfolio ? (liveWorkspace ? "Live Portfolio" : "Portfolio")
-                    : liveWorkspace && tradingWorkspace ? "Trading / Live Trading"
-                    : tradingModule ? "Trading / " + tradingModule.title
+                    : portfolio ? "Live Portfolio"
+                    : tradingWorkspace ? "Trading / " + ((liveModule ?? tradingModule)?.title ?? "Live Trading")
                     : loc.pathname === "/admin" ? "Administration" : loc.pathname === "/user/dashboard" ? "Dashboard" : "Overview"}
                   {loc.pathname === "/user/dashboard" && <span className="workspace-spark workspace-spark-delayed" aria-hidden="true"> ✳</span>}
                 </b>
@@ -389,22 +358,17 @@ export function App() {
                 </>
               ) : (
                 <DisclosureGate key={user.id}>
-                  {portfolio && liveWorkspace && <div className="page-heading">
+                  {portfolio && <div className="page-heading">
                     <div><h1>Live Portfolio</h1><p>Holdings and funds from your connected broker.</p></div>
                     {brokerManagementAvailable && <Link to="/user/brokers">Broker Management</Link>}
                   </div>}
-                  {tradingWorkspace && liveWorkspace && <LiveTradingStatus brokerManagementAvailable={brokerManagementAvailable} />}
-                  {brokerManagementAvailable && (portfolio || tradingWorkspace) &&
-                    <DhanAccountData initialView={brokerView} />}
-                  {(tradingWorkspace || portfolio) && !liveWorkspace && (
-                    paperWorkspaceReady
-                      ? portfolio ? <NativePortfolio /> : tradingModule && <LiveTrading module={tradingModule} />
-                      : <p role={executionMode === "unavailable" ? "alert" : "status"}>
-                        {executionMode === "unavailable" ? "Trading mode could not be verified. Refresh to try again." : "Checking trading mode…"}
-                      </p>
-                  )}
+                  {tradingWorkspace && <LiveTradingStatus brokerManagementAvailable={brokerManagementAvailable} />}
+                  {!brokers && !portfolio && !tradingWorkspace && <Dashboard user={user} notify={notify} hidePaper />}
+                  {brokerManagementAvailable && (dashboard || portfolio || tradingWorkspace) &&
+                    <BrokerAccountData initialView={brokerView} />}
+                  {!brokerManagementAvailable && (tradingWorkspace || portfolio) &&
+                    <p>Broker connections are currently unavailable.</p>}
                   {brokers && <BrokerManagement />}
-                  {!brokers && !portfolio && !tradingWorkspace && <Dashboard user={user} notify={notify} hidePaper={liveWorkspace} />}
                 </DisclosureGate>
               )}
             </div>
